@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
+import warnings
 
 import cv2
 import numpy as np
@@ -18,19 +19,29 @@ from .types import BBox, DetectedFace
 
 
 def load_image_exif_bgr(path: str | Path) -> np.ndarray:
-    """Read image from disk and physically apply EXIF Orientation if present."""
+    """Read image from disk with EXIF Orientation applied (zero Pillow dependency).
+
+    Uses OpenCV 4.x IMREAD_COLOR via numpy buffer (handles EXIF orientation and
+    non-ASCII paths cleanly), falling back to Pillow only if OpenCV cannot decode.
+    """
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Failed to load image: {path}")
+
+    buf = np.fromfile(str(p), dtype=np.uint8)
+    bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR) if buf.size > 0 else None
+    if bgr is not None:
+        return bgr
+
     try:
         from PIL import Image, ImageOps
 
-        with Image.open(path) as pil_img:
+        with Image.open(p) as pil_img:
             pil_img = ImageOps.exif_transpose(pil_img)
             rgb = np.array(pil_img.convert("RGB"))
             return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-    except Exception:
-        bgr = cv2.imread(str(path), cv2.IMREAD_COLOR)
-        if bgr is None:
-            raise FileNotFoundError(f"Failed to load image: {path}")
-        return bgr
+    except Exception as exc:
+        raise RuntimeError(f"Failed to decode image: {path}") from exc
 
 
 def rotate_image_cw(img: np.ndarray, angle_deg: int) -> np.ndarray:
@@ -99,8 +110,16 @@ class YuNetDetector:
         # Respect static spatial dimensions embedded in the ONNX model (e.g. 640x640 vs 320x320)
         in_shape = self.session.get_inputs()[0].shape
         if len(in_shape) == 4 and isinstance(in_shape[2], int) and isinstance(in_shape[3], int):
-            self.input_h = int(in_shape[2])
-            self.input_w = int(in_shape[3])
+            static_h, static_w = int(in_shape[2]), int(in_shape[3])
+            if (static_w, static_h) != (self.input_w, self.input_h):
+                warnings.warn(
+                    f"YuNet ONNX has static input shape {static_w}x{static_h}, overriding configured "
+                    f"input_size {self.input_w}x{self.input_h}. Use tools/reshape_yunet_onnx.py if unintended.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            self.input_h = static_h
+            self.input_w = static_w
 
     def _letterbox(self, img_bgr: np.ndarray) -> Tuple[np.ndarray, float, int, int]:
         h, w = img_bgr.shape[:2]
@@ -239,6 +258,7 @@ class YuNetDetector:
         img_bgr: np.ndarray,
         enable_auto_rotate: bool = False,
         score_threshold: Optional[float] = None,
+        high_score_threshold: Optional[float] = None,
     ) -> Tuple[np.ndarray, List[DetectedFace], int]:
         """Detect faces with optional 90/270/180 right-angle recovery for EXIF-less images."""
         faces = self.detect(img_bgr, score_threshold=score_threshold)
@@ -258,6 +278,24 @@ class YuNetDetector:
                         r_faces = self.detect(rotated, score_threshold=score_threshold)
                         if r_faces:
                             return rotated, r_faces, rot_cw
+
+                # Guard against a low-confidence 0-degree background false positive
+                # preventing 90/270/180 recovery on a genuinely rotated photo.
+                best_0_score = max(f.score for f in faces)
+                if high_score_threshold is not None and best_0_score < high_score_threshold:
+                    best_rot_result: Optional[Tuple[np.ndarray, List[DetectedFace], int, float]] = None
+                    for rot_cw in (90, 270, 180):
+                        rotated = rotate_image_cw(img_bgr, rot_cw)
+                        r_faces = self.detect(rotated, score_threshold=score_threshold)
+                        if not r_faces:
+                            continue
+                        r_score = max(f.score for f in r_faces)
+                        if best_rot_result is None or r_score > best_rot_result[3]:
+                            best_rot_result = (rotated, r_faces, rot_cw, r_score)
+                    if best_rot_result is not None and (
+                        best_rot_result[3] >= high_score_threshold or best_rot_result[3] > best_0_score + 0.15
+                    ):
+                        return best_rot_result[0], best_rot_result[1], best_rot_result[2]
             return img_bgr, faces, 0
 
         if not enable_auto_rotate:
@@ -319,7 +357,7 @@ class YuNetDetector:
                 mapped_lm[:, 1] += ry1
                 best_face = DetectedFace(
                     bbox=mapped_box,
-                    score=max(face.score, rf.score),
+                    score=rf.score,
                     landmarks=mapped_lm,
                 )
         return best_face if (best_face is not None and best_iou >= 0.30) else face
