@@ -3,7 +3,7 @@
 models:
   yunet: weights/yunet_320x320.onnx
   blurlight: weights/blurlight_112x112.onnx
-  arcface: weights/mbf_arcface_256.onnx
+  arcface: weights/w600k_mbf.onnx
   providers: [CPUExecutionProvider]
 
 detect:
