@@ -14,3 +14,4 @@ data/
 runs/
 checkpoints/
 outputs/
+logs/

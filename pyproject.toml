@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "face-quality-lite"
+version = "0.1.0"
+description = "Lightweight 3-model ONNX Runtime face quality assessment and feature extraction SDK"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "numpy>=1.24.0",
+    "opencv-python>=4.8.0",
+    "onnxruntime>=1.16.0",
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+train = [
+    "torch>=2.1.0",
+    "onnx>=1.15.0",
+    "onnxsim>=0.4.35",
+    "tqdm>=4.66.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["python"]
