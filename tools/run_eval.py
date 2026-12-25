@@ -161,6 +161,7 @@ def run_physical_sweep(
                     frozen_landmarks=lm if freeze_landmarks else None,
                     keep_image=(img_i < 8),
                     keep_embedding=False,
+                    extract_feature=False,
                     source_path=f"{item.path.name}:{case.name}",
                 )
             if img_i < 4 and rec.aligned_rgb_112 is not None:
@@ -189,6 +190,7 @@ def run_physical_sweep(
                         frozen_landmarks=lm if freeze_landmarks else None,
                         keep_image=(lv_idx in (2, len(suite.levels) - 1) and img_i < 3),
                         keep_embedding=False,
+                        extract_feature=False,
                         source_path=f"{item.path.name}:{suite.name}_L{lv_idx}",
                     )
                     if lv_idx in (2, len(suite.levels) - 1) and img_i < 2 and rec.aligned_rgb_112 is not None:
@@ -208,6 +210,9 @@ def run_physical_sweep(
                 acc["sev_vals"].append(sev_val)
                 acc["blur_crosstalk"].append(rec.blur)
                 acc["eye_crosstalk"].append(rec.occ_eye)
+
+        if (img_i + 1) % 25 == 0 or (img_i + 1) == n:
+            print(f"      [1/3] Sweep progress: {img_i + 1}/{n} portraits", flush=True)
 
     benign_summary: List[Dict[str, Any]] = []
     for b_idx, case in enumerate(BENIGN_CONTROLS):
@@ -338,6 +343,8 @@ def run_edc_evaluation(
         cache[p] = rec
         if keep_img and rec.aligned_rgb_112 is not None:
             visual_pool.append((rec, "pairs"))
+        if (idx + 1) % 1500 == 0 or (idx + 1) == len(unique_paths):
+            print(f"      [2/3] Scored {idx + 1}/{len(unique_paths)} unique pair images", flush=True)
 
     rng = np.random.default_rng(seed)
     gen_sims: List[float] = []
@@ -484,8 +491,15 @@ def run_labeled_evaluation(
     scored: List[Tuple[LabeledSample, ScoreRecord]] = []
     visual_pool: List[Tuple[ScoreRecord, str]] = []
 
+    need_feat = hasattr(scorer, "cfg") and scorer.cfg.feature.min_feature_norm > 0.0
     for s in samples:
-        rec = scorer.score_file(s.path, prealigned_112="auto", keep_image=True, keep_embedding=False)
+        rec = scorer.score_file(
+            s.path,
+            prealigned_112="auto",
+            keep_image=True,
+            keep_embedding=False,
+            extract_feature=need_feat,
+        )
         scored.append((s, rec))
         visual_pool.append((rec, s.category or ("good" if s.accept else "bad")))
 
@@ -541,13 +555,38 @@ def run_labeled_evaluation(
         aucs["yinyang_vs_good_auc"] = auc_score([r.yinyang for r in good_det], yy_bad)
 
     # Threshold recommendations at FRR = 1%, 2%, 5%:
-    # Prefer geometry-OK accepted faces (excluding OUT_OF_BOUND/POSE_ERR black-padded crops),
-    # and include eyeglasses_clear when calibrating max_occ_eye (capped at 0.65 if noisy public
-    # labels mix dark sunglasses into eyeglasses_clear).
+    # Prefer geometry-OK accepted faces; if small public photos (e.g. CelebA 178x218) trigger
+    # LOW_RES, still filter out extreme side-profiles / out-of-bound faces so background pixels
+    # inside cheek ROIs do not corrupt max_yinyang / light calibration.
+    def _pose_and_bound_ok(r: ScoreRecord) -> bool:
+        if not (r.detected and r.pose_valid and r.in_safe_bound):
+            return False
+        if not hasattr(scorer, "cfg"):
+            return True
+        g = scorer.cfg.geometry
+        return (
+            (not np.isfinite(r.roll) or abs(r.roll) <= g.max_roll)
+            and (not np.isfinite(r.yaw) or abs(r.yaw) <= g.max_yaw)
+            and (not np.isfinite(r.pitch) or abs(r.pitch) <= g.max_pitch)
+        )
+
     accept_geom_ok = [r for r in all_accept if r.detected and r.geom_code == ErrorCode.OK]
-    calib_pool = accept_geom_ok if len(accept_geom_ok) >= 5 else [r for r in all_accept if r.detected]
+    accept_pose_ok = [r for r in all_accept if _pose_and_bound_ok(r)]
+    if len(accept_geom_ok) >= 5:
+        calib_pool = accept_geom_ok
+    elif len(accept_pose_ok) >= 5:
+        calib_pool = accept_pose_ok
+    else:
+        calib_pool = [r for r in all_accept if r.detected]
+
     good_geom_ok = [r for r in good_recs if r.detected and r.geom_code == ErrorCode.OK]
-    good_eye_pool = good_geom_ok if len(good_geom_ok) >= 5 else good_det
+    good_pose_ok = [r for r in good_recs if _pose_and_bound_ok(r)]
+    if len(good_geom_ok) >= 5:
+        good_eye_pool = good_geom_ok
+    elif len(good_pose_ok) >= 5:
+        good_eye_pool = good_pose_ok
+    else:
+        good_eye_pool = good_det
 
     recommendations: Dict[str, Dict[str, float]] = {}
     if len(calib_pool) >= 5:

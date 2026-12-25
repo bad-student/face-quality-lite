@@ -44,6 +44,30 @@ class TestDegradations(unittest.TestCase):
         mouth_diff = float(np.mean(np.abs(mouth_img[70:108, 24:88].astype(np.float32) - self.clean[70:108, 24:88].astype(np.float32))))
         self.assertGreater(mouth_diff, 5.0)
 
+    def test_skin_hand_eye_and_mouth_occlusion(self) -> None:
+        # Draw high-contrast eyes & mouth on clean canvas so same-subject skin hand clearly occludes them
+        face = self.clean.copy()
+        face[46:58, 30:46] = (20, 20, 25)
+        face[46:58, 66:82] = (20, 20, 25)
+        face[86:98, 40:72] = (175, 55, 65)
+
+        eye_hand = apply_eye_occlusion(face, np.random.default_rng(7), style="skin_hand")
+        self.assertEqual(eye_hand.shape, (112, 112, 3))
+        self.assertEqual(eye_hand.dtype, np.uint8)
+        eye_diff = float(np.mean(np.abs(eye_hand[44:60, 24:88].astype(np.float32) - face[44:60, 24:88].astype(np.float32))))
+        self.assertGreater(eye_diff, 8.0)
+
+        mouth_hand = apply_mouth_occlusion(face, np.random.default_rng(9), style="skin_hand")
+        self.assertEqual(mouth_hand.shape, (112, 112, 3))
+        self.assertEqual(mouth_hand.dtype, np.uint8)
+        mouth_diff = float(np.mean(np.abs(mouth_hand[80:104, 34:78].astype(np.float32) - face[80:104, 34:78].astype(np.float32))))
+        self.assertGreater(mouth_diff, 10.0)
+        # Mouth-hand occlusion must not leak up into eye band (y in [44, 58]) across seeds
+        for sd in range(20):
+            mh = apply_mouth_occlusion(face, np.random.default_rng(sd), style="skin_hand")
+            eye_leak = float(np.mean(np.abs(mh[44:56, 30:82].astype(np.float32) - face[44:56, 30:82].astype(np.float32))))
+            self.assertLess(eye_leak, 1.0)
+
     def test_blur_and_exposure_label_ranges(self) -> None:
         for _ in range(30):
             b_img, y_blur = apply_blur(self.clean, self.rng)

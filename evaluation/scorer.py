@@ -134,6 +134,7 @@ class FaceScorer:
         pose_score: float = 1.0,
         keep_image: bool = False,
         keep_embedding: bool = True,
+        extract_feature: bool = True,
         source_path: str = "",
     ) -> ScoreRecord:
         """Score an already-aligned 112x112 RGB face (e.g. xqlfw_aligned_112)."""
@@ -168,7 +169,7 @@ class FaceScorer:
         emb: Optional[np.ndarray] = None
         feat_norm = float("nan")
         pipeline_code = quality_code
-        if self.extractor is not None:
+        if extract_feature and self.extractor is not None:
             raw_emb, feat_norm = self.extractor.extract_tensor(blob)
             if keep_embedding:
                 emb = raw_emb
@@ -214,6 +215,7 @@ class FaceScorer:
         frozen_landmarks: Optional[np.ndarray] = None,
         keep_image: bool = False,
         keep_embedding: bool = True,
+        extract_feature: bool = True,
         source_path: str = "",
     ) -> ScoreRecord:
         """Run full Stage 1 -> Stage 2 -> Stage 3 without early exit on quality/geometry."""
@@ -325,7 +327,7 @@ class FaceScorer:
 
         emb: Optional[np.ndarray] = None
         feat_norm = float("nan")
-        if self.extractor is not None:
+        if extract_feature and self.extractor is not None:
             raw_emb, feat_norm = self.extractor.extract_tensor(blob)
             if keep_embedding:
                 emb = raw_emb
@@ -338,7 +340,8 @@ class FaceScorer:
         elif frozen_landmarks is None and det_score < self.cfg.detect.high_score:
             pipeline_code = ErrorCode.LOW_DET_SCORE
         elif (
-            self.extractor is not None
+            extract_feature
+            and self.extractor is not None
             and self.cfg.feature.min_feature_norm > 0.0
             and feat_norm < self.cfg.feature.min_feature_norm
         ):
@@ -382,6 +385,7 @@ class FaceScorer:
         prealigned_112: str = "auto",
         keep_image: bool = False,
         keep_embedding: bool = True,
+        extract_feature: bool = True,
     ) -> ScoreRecord:
         """Score an image file. prealigned_112 in {'auto', 'yes', 'no'}."""
         p = Path(image_path)
@@ -395,11 +399,13 @@ class FaceScorer:
                 rgb,
                 keep_image=keep_image,
                 keep_embedding=keep_embedding,
+                extract_feature=extract_feature,
                 source_path=str(p),
             )
         return self.score_image(
             bgr,
             keep_image=keep_image,
             keep_embedding=keep_embedding,
+            extract_feature=extract_feature,
             source_path=str(p),
         )

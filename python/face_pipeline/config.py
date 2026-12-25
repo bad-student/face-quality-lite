@@ -49,7 +49,7 @@ class QualityConfig:
     max_light: float = 0.84
     max_occ_eye: float = 0.50
     max_occ_mouth: float = 0.50
-    max_yinyang: float = 0.16
+    max_yinyang: float = 0.22
     yinyang_eps: float = 20.0
     use_skin_mask: bool = True
     min_skin_ratio: float = 0.35

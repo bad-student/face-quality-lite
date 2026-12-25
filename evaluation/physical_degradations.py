@@ -21,14 +21,22 @@ import cv2
 import numpy as np
 
 
+_SRGB_TO_LIN_LUT = np.power(np.arange(256, dtype=np.float32) / 255.0, 2.2)
+_LIN_LUT_SIZE = 4096
+_LIN_TO_SRGB_LUT = np.clip(
+    np.round(np.power(np.linspace(0.0, 1.0, _LIN_LUT_SIZE, dtype=np.float32), 1.0 / 2.2) * 255.0),
+    0,
+    255,
+).astype(np.uint8)
+
+
 def _srgb_to_linear(img_u8: np.ndarray) -> np.ndarray:
-    x = img_u8.astype(np.float32) / 255.0
-    return np.power(np.clip(x, 0.0, 1.0), 2.2)
+    return _SRGB_TO_LIN_LUT[img_u8]
 
 
 def _linear_to_srgb(lin: np.ndarray) -> np.ndarray:
-    x = np.power(np.clip(lin, 0.0, 1.0), 1.0 / 2.2)
-    return np.clip(np.round(x * 255.0), 0, 255).astype(np.uint8)
+    idx = np.clip(np.rint(lin * (_LIN_LUT_SIZE - 1)).astype(np.int32), 0, _LIN_LUT_SIZE - 1)
+    return _LIN_TO_SRGB_LUT[idx]
 
 
 def _eye_frame(landmarks: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float]:

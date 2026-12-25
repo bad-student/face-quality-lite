@@ -31,7 +31,7 @@ quality:
   max_light: 0.82
   max_occ_eye: 0.45
   max_occ_mouth: 0.45
-  max_yinyang: 0.14
+  max_yinyang: 0.22
   yinyang_eps: 20.0
   use_skin_mask: true
   min_skin_ratio: 0.35

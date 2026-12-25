@@ -34,14 +34,12 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 XQLFW_ZIP_URLS: Tuple[str, ...] = (
+    "https://github.com/Martlgap/xqlfw/releases/download/1.0/xqlfw_aligned_112.zip",
     "https://github.com/Martlgap/xqlfw/raw/main/xqlfw_aligned_112.zip",
-    "https://martlgap.github.io/xqlfw/xqlfw_aligned_112.zip",
-    "https://github.com/Martlgap/xqlfw/raw/master/xqlfw_aligned_112.zip",
 )
 XQLFW_PAIRS_URLS: Tuple[str, ...] = (
+    "https://github.com/Martlgap/xqlfw/releases/download/1.0/xqlfw_pairs.txt",
     "https://github.com/Martlgap/xqlfw/raw/main/xqlfw_pairs.txt",
-    "https://martlgap.github.io/xqlfw/xqlfw_pairs.txt",
-    "https://github.com/Martlgap/xqlfw/raw/master/xqlfw_pairs.txt",
 )
 
 
@@ -104,12 +102,28 @@ def _iter_hf_rows(
     try:
         from datasets import load_dataset  # type: ignore
 
-        ds = load_dataset(dataset, name=None if config == "default" else config, split=split, streaming=True)
-        for idx, row in enumerate(ds):
-            if idx >= max_scan:
-                break
-            yield dict(row)
-        return
+        try:
+            ds = load_dataset(dataset, name=None if config == "default" else config, split=split, streaming=True)
+            for idx, row in enumerate(ds):
+                if idx >= max_scan:
+                    break
+                yield dict(row)
+            return
+        except ValueError:
+            # Fallback for `imagefolder` repos where `datasets` streaming mis-parses folder class labels:
+            # load the auto-converted Parquet branch directly via huggingface_hub (honors HF_ENDPOINT).
+            ds_pq = load_dataset(
+                dataset,
+                name=None if config == "default" else config,
+                split=split,
+                revision="refs/convert/parquet",
+                streaming=True,
+            )
+            for idx, row in enumerate(ds_pq):
+                if idx >= max_scan:
+                    break
+                yield dict(row)
+            return
     except ImportError:
         pass
 

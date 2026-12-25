@@ -22,7 +22,7 @@ def compute_total_quality_score(
     blur: float,
     light: float,
     yinyang: float,
-    max_yinyang: float = 0.16,
+    max_yinyang: float = 0.22,
     occ_eye: float = 0.0,
     occ_mouth: float = 0.0,
 ) -> float:

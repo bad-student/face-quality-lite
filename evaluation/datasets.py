@@ -85,7 +85,13 @@ def select_clean_gallery(
             stats["filtered_external_attr"] += 1
             continue
 
-        rec = scorer.score_file(p, prealigned_112="no", keep_image=True, keep_embedding=False)
+        rec = scorer.score_file(
+            p,
+            prealigned_112="no",
+            keep_image=True,
+            keep_embedding=False,
+            extract_feature=False,
+        )
         if not rec.detected or rec.geom_code.value != "OK":
             stats["filtered_geometry"] += 1
             continue

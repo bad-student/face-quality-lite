@@ -24,8 +24,8 @@ import numpy as np
 @dataclass
 class DegradationConfig:
     # Occlusion probabilities
-    prob_occ_eye: float = 0.16
-    prob_occ_mouth: float = 0.22
+    prob_occ_eye: float = 0.18
+    prob_occ_mouth: float = 0.25
     # Blur probabilities
     prob_blur: float = 0.70
     # Exposure probabilities
@@ -46,8 +46,106 @@ def _alpha_blend(dst: np.ndarray, overlay: np.ndarray, mask_f32: np.ndarray) -> 
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
-def apply_eye_occlusion(img_rgb: np.ndarray, rng: np.random.Generator) -> np.ndarray:
-    """Synthesize sunglasses or eye-region occlusion on aligned 112x112 RGB face.
+def _sample_skin_hand_layer(img_rgb: np.ndarray, rng: np.random.Generator, angle_deg: float) -> np.ndarray:
+    """Build a realistic same-subject skin-toned hand/palm texture from cheek or forehead."""
+    h, w = img_rgb.shape[:2]
+    # Sample from left cheek, right cheek, or forehead on aligned 112x112 coordinates
+    patch_choice = int(rng.integers(0, 3))
+    if patch_choice == 0:
+        patch = img_rgb[60:82, 24:46]
+    elif patch_choice == 1:
+        patch = img_rgb[60:82, 66:88]
+    else:
+        patch = img_rgb[14:34, 34:78]
+
+    if patch.size == 0:
+        patch = np.full((16, 16, 3), (190, 155, 135), dtype=np.uint8)
+
+    # Resize skin patch + slight palm/back-of-hand tone variation (hands are slightly warmer/darker or brighter)
+    tile = cv2.resize(patch, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+    gain = float(rng.uniform(0.84, 1.14))
+    rgb_shift = rng.uniform(-9.0, 9.0, size=(1, 1, 3)).astype(np.float32)
+
+    # Oriented finger ridges & gentle 3D palm curvature along hand tilt direction
+    yy, xx = np.meshgrid(np.linspace(-1.0, 1.0, h, dtype=np.float32), np.linspace(-1.0, 1.0, w, dtype=np.float32), indexing="ij")
+    rad = float(np.radians(angle_deg))
+    u = xx * np.cos(rad) + yy * np.sin(rad)
+    v = -xx * np.sin(rad) + yy * np.cos(rad)
+    freq = float(rng.uniform(10.0, 18.0))
+    finger_ridges = 1.0 + float(rng.uniform(0.05, 0.11)) * np.sin(v * freq) - 0.12 * (u * u)
+
+    noise = rng.normal(0.0, 3.5, size=tile.shape).astype(np.float32)
+    out = tile * gain * finger_ridges[..., None] + rgb_shift + noise
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
+def _composite_skin_hand(
+    img_rgb: np.ndarray,
+    mask_bin: np.ndarray,
+    rng: np.random.Generator,
+    angle_deg: float,
+) -> np.ndarray:
+    """Composite a skin-toned hand mask with soft edges and an ambient cast shadow onto the face."""
+    skin_layer = _sample_skin_hand_layer(img_rgb, rng, angle_deg=angle_deg)
+    # Ambient occlusion shadow right outside the palm/finger contour
+    shadow_blur = cv2.GaussianBlur(mask_bin, (11, 11), 3.0)
+    shadow_strength = float(rng.uniform(0.22, 0.42))
+    shadow = np.clip((shadow_blur - mask_bin) * 2.2, 0.0, 1.0) * shadow_strength
+    base = np.clip(img_rgb.astype(np.float32) * (1.0 - shadow[..., None]), 0, 255).astype(np.uint8)
+
+    soft_mask = cv2.GaussianBlur(mask_bin, (5, 5), 1.0)
+    return _alpha_blend(base, skin_layer, soft_mask)
+
+
+def _draw_palm_and_fingers(
+    mask: np.ndarray,
+    cx: float,
+    cy: float,
+    rx: float,
+    ry: float,
+    angle_deg: float,
+    rng: np.random.Generator,
+) -> None:
+    """Draw a tilted palm ellipse plus 2-4 protruding finger capsules onto `mask`."""
+    cv2.ellipse(
+        mask,
+        (int(round(cx)), int(round(cy))),
+        (max(4, int(round(rx))), max(4, int(round(ry)))),
+        angle_deg,
+        0,
+        360,
+        1.0,
+        -1,
+        cv2.LINE_AA,
+    )
+    n_fingers = int(rng.integers(2, 5))
+    rad = float(np.radians(angle_deg))
+    dir_x, dir_y = np.cos(rad), np.sin(rad)
+    perp_x, perp_y = -dir_y, dir_x
+    finger_len = rx * float(rng.uniform(0.55, 0.95))
+    finger_r = max(3, int(round(ry * float(rng.uniform(0.24, 0.36)))))
+    offsets = np.linspace(-0.65 * ry, 0.65 * ry, n_fingers)
+    for off in offsets:
+        sx = cx + off * perp_x + 0.35 * rx * dir_x
+        sy = cy + off * perp_y + 0.35 * rx * dir_y
+        ex = sx + finger_len * dir_x + float(rng.uniform(-2.0, 2.0))
+        ey = sy + finger_len * dir_y + float(rng.uniform(-2.0, 2.0))
+        cv2.line(
+            mask,
+            (int(round(sx)), int(round(sy))),
+            (int(round(ex)), int(round(ey))),
+            1.0,
+            thickness=2 * finger_r,
+            lineType=cv2.LINE_AA,
+        )
+
+
+def apply_eye_occlusion(
+    img_rgb: np.ndarray,
+    rng: np.random.Generator,
+    style: str | None = None,
+) -> np.ndarray:
+    """Synthesize sunglasses, visor, skin-toned hand, or generic patch over eye region.
 
     ArcFace 112x112 landmarks: left eye ~(38.3, 51.7), right eye ~(73.5, 51.5).
     """
@@ -55,7 +153,8 @@ def apply_eye_occlusion(img_rgb: np.ndarray, rng: np.random.Generator) -> np.nda
     mask = np.zeros((h, w), dtype=np.float32)
     overlay = img_rgb.copy()
 
-    style = rng.choice(["sunglasses", "visor", "hand_patch"], p=[0.65, 0.15, 0.20])
+    if style is None:
+        style = str(rng.choice(["sunglasses", "visor", "skin_hand", "hand_patch"], p=[0.50, 0.10, 0.28, 0.12]))
     jx = int(rng.integers(-3, 4))
     jy = int(rng.integers(-3, 4))
 
@@ -108,7 +207,33 @@ def apply_eye_occlusion(img_rgb: np.ndarray, rng: np.random.Generator) -> np.nda
         mask = cv2.GaussianBlur(mask, (3, 3), 0.8)
         return _alpha_blend(img_rgb, overlay, mask)
 
-    # Irregular hand / object patch covering one or both eyes
+    if style == "skin_hand":
+        # Same-subject skin-toned hand covering 1 eye (45%) or both eyes (55%)
+        cover_both = bool(rng.random() < 0.55)
+        if cover_both:
+            cx = 56.0 + float(jx)
+            cy = 52.0 + float(jy)
+            rx = float(rng.uniform(30.0, 44.0))
+            ry = float(rng.uniform(11.0, 17.0))
+            angle = float(rng.uniform(-20.0, 20.0))
+        elif rng.random() < 0.5:
+            cx = 34.0 + float(jx)
+            cy = 52.0 + float(jy)
+            rx = float(rng.uniform(16.0, 24.0))
+            ry = float(rng.uniform(11.0, 16.0))
+            angle = float(rng.uniform(-25.0, 25.0))
+        else:
+            cx = 78.0 + float(jx)
+            cy = 52.0 + float(jy)
+            rx = float(rng.uniform(16.0, 24.0))
+            ry = float(rng.uniform(11.0, 16.0))
+            angle = float(rng.uniform(155.0, 205.0))
+        _draw_palm_and_fingers(mask, cx, cy, rx, ry, angle, rng)
+        # Keep eye-occlusion strictly above mouth region (y ~ 92) to avoid cross-head label noise
+        mask[74:, :] = 0.0
+        return _composite_skin_hand(img_rgb, mask, rng, angle_deg=angle)
+
+    # Irregular non-skin object patch covering one or both eyes
     cover_both = bool(rng.random() < 0.5)
     if cover_both:
         x1, x2 = int(rng.integers(16, 26)), int(rng.integers(86, 98))
@@ -126,8 +251,12 @@ def apply_eye_occlusion(img_rgb: np.ndarray, rng: np.random.Generator) -> np.nda
     return _alpha_blend(img_rgb, overlay, mask)
 
 
-def apply_mouth_occlusion(img_rgb: np.ndarray, rng: np.random.Generator) -> np.ndarray:
-    """Synthesize surgical mask / KN95 / scarf / hand covering nose & mouth.
+def apply_mouth_occlusion(
+    img_rgb: np.ndarray,
+    rng: np.random.Generator,
+    style: str | None = None,
+) -> np.ndarray:
+    """Synthesize surgical mask / KN95 / same-subject skin hand / scarf covering nose & mouth.
 
     ArcFace 112x112 landmarks: nose tip ~(56.0, 71.7), mouth ~(41.5..70.7, 92.3).
     """
@@ -135,7 +264,8 @@ def apply_mouth_occlusion(img_rgb: np.ndarray, rng: np.random.Generator) -> np.n
     mask = np.zeros((h, w), dtype=np.float32)
     overlay = np.zeros_like(img_rgb, dtype=np.uint8)
 
-    style = rng.choice(["surgical_mask", "kn95", "scarf_or_hand"], p=[0.55, 0.25, 0.20])
+    if style is None:
+        style = str(rng.choice(["surgical_mask", "kn95", "skin_hand", "scarf_or_hand"], p=[0.42, 0.20, 0.28, 0.10]))
     jx = int(rng.integers(-3, 4))
     jy = int(rng.integers(-4, 5))
 
@@ -191,7 +321,31 @@ def apply_mouth_occlusion(img_rgb: np.ndarray, rng: np.random.Generator) -> np.n
         cv2.line(out, (95 + jx, cheek_y + 2), (w - 3, cheek_y - 6), strap_color, 1, cv2.LINE_AA)
         return out
 
-    # Scarf or hand covering mouth/chin area
+    if style == "skin_hand":
+        # Same-subject skin-toned hand covering mouth / nose+mouth from below or side
+        cx = 56.0 + float(rng.uniform(-10.0, 10.0))
+        cy = float(rng.uniform(86.0, 98.0))
+        rx = float(rng.uniform(22.0, 34.0))
+        ry = float(rng.uniform(14.0, 22.0))
+        # Hand reaching up from chin, bottom-left, or bottom-right (keep fingertips below eye band)
+        angle = float(rng.choice([-90.0, -60.0, -120.0, 0.0, 180.0])) + float(rng.uniform(-18.0, 18.0))
+        if abs(np.sin(np.radians(angle))) > 0.5:
+            rx = min(rx, 20.0)
+        _draw_palm_and_fingers(mask, cx, cy, rx, ry, angle, rng)
+        # Also cover lower wrist/chin edge so hand enters naturally from frame bottom/side
+        if rng.random() < 0.65:
+            cv2.rectangle(
+                mask,
+                (max(0, int(cx - rx * 0.85)), int(cy)),
+                (min(w - 1, int(cx + rx * 0.85)), h - 1),
+                1.0,
+                -1,
+            )
+        # Keep mouth-occlusion strictly below eye band (y ~ 51) to avoid corrupting occ_eye=0 label
+        mask[:64, :] = 0.0
+        return _composite_skin_hand(img_rgb, mask, rng, angle_deg=angle)
+
+    # Scarf or generic object covering mouth/chin area
     top_y = int(rng.integers(66, 84))
     x1 = int(rng.integers(10, 32))
     x2 = int(rng.integers(80, 104))
