@@ -42,11 +42,38 @@ class TestMatcher(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             idx_path = Path(tmp) / "gallery.npz"
             gal.save(idx_path)
+            with np.load(idx_path, allow_pickle=False) as raw:
+                self.assertEqual(raw["ids"].dtype.kind, "U")
             reloaded = FaceGallery.load(idx_path)
             self.assertEqual(len(reloaded), 2)
+            self.assertEqual(reloaded.dim, 512)
             hits2 = reloaded.search(v_alice_query, top_k=1, threshold=0.40)
             self.assertEqual(hits2[0].person_id, "alice")
             self.assertAlmostEqual(hits2[0].score, hits[0].score, places=5)
+
+            # Custom non-.npz suffix must write to the exact path without appending .npz
+            custom_path = Path(tmp) / "gallery.idx"
+            gal.save(custom_path)
+            self.assertTrue(custom_path.is_file())
+            self.assertEqual(len(FaceGallery.load(custom_path)), 2)
+
+            # Empty gallery round-trip
+            empty_path = Path(tmp) / "empty.npz"
+            FaceGallery().save(empty_path)
+            self.assertEqual(len(FaceGallery.load(empty_path)), 0)
+
+    def test_dimension_mismatch_raises(self) -> None:
+        a = np.ones(256, dtype=np.float32)
+        b = np.ones(512, dtype=np.float32)
+        with self.assertRaises(ValueError):
+            cosine_similarity(a, b)
+
+        gal = FaceGallery()
+        gal.add("alice", a)
+        with self.assertRaises(ValueError):
+            gal.add("bob", b)
+        with self.assertRaises(ValueError):
+            gal.search(b)
 
 
 if __name__ == "__main__":
