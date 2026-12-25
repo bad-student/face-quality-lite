@@ -16,6 +16,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+eval = [
+    "Pillow>=10.0.0",
+    "matplotlib>=3.7.0",
+]
 train = [
     "torch>=2.1.0",
     "onnx>=1.15.0",
