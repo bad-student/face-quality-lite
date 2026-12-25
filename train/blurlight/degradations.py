@@ -46,98 +46,183 @@ def _alpha_blend(dst: np.ndarray, overlay: np.ndarray, mask_f32: np.ndarray) -> 
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
-def _sample_skin_hand_layer(img_rgb: np.ndarray, rng: np.random.Generator, angle_deg: float) -> np.ndarray:
-    """Build a realistic same-subject skin-toned hand/palm texture from cheek or forehead."""
-    h, w = img_rgb.shape[:2]
-    # Sample from left cheek, right cheek, or forehead on aligned 112x112 coordinates
-    patch_choice = int(rng.integers(0, 3))
-    if patch_choice == 0:
-        patch = img_rgb[60:82, 24:46]
-    elif patch_choice == 1:
-        patch = img_rgb[60:82, 66:88]
+def _estimate_cheek_skin_rgb(img_rgb: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """Estimate clean lit cheek/forehead skin RGB using YCrCb skin filtering to match subject tone."""
+    ycrcb = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2YCrCb)
+    rois_rgb = [img_rgb[60:80, 26:45], img_rgb[60:80, 67:86], img_rgb[20:38, 38:74]]
+    rois_ycc = [ycrcb[60:80, 26:45], ycrcb[60:80, 67:86], ycrcb[20:38, 38:74]]
+    skin_pixels = []
+    for r_rgb, r_ycc in zip(rois_rgb, rois_ycc):
+        cr = r_ycc[:, :, 1]
+        cb = r_ycc[:, :, 2]
+        m = (cr >= 130) & (cr <= 178) & (cb >= 75) & (cb <= 132)
+        if int(m.sum()) >= 20:
+            skin_pixels.append(r_rgb[m])
+    if skin_pixels:
+        all_px = np.concatenate(skin_pixels, axis=0).astype(np.float32)
+        # Use 60th percentile luminance skin subset so shadows near nose/jaw do not muddy the hand tone
+        luma = 0.299 * all_px[:, 0] + 0.587 * all_px[:, 1] + 0.114 * all_px[:, 2]
+        lo_q, hi_q = np.percentile(luma, [45.0, 80.0])
+        lit = all_px[(luma >= lo_q) & (luma <= hi_q)]
+        base = np.median(lit if len(lit) >= 10 else all_px, axis=0).astype(np.float32)
     else:
-        patch = img_rgb[14:34, 34:78]
+        base = np.median(img_rgb[60:80, 26:86].reshape(-1, 3), axis=0).astype(np.float32)
 
-    if patch.size == 0:
-        patch = np.full((16, 16, 3), (190, 155, 135), dtype=np.uint8)
-
-    # Resize skin patch + slight palm/back-of-hand tone variation (hands are slightly warmer/darker or brighter)
-    tile = cv2.resize(patch, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
-    gain = float(rng.uniform(0.84, 1.14))
-    rgb_shift = rng.uniform(-9.0, 9.0, size=(1, 1, 3)).astype(np.float32)
-
-    # Oriented finger ridges & gentle 3D palm curvature along hand tilt direction
-    yy, xx = np.meshgrid(np.linspace(-1.0, 1.0, h, dtype=np.float32), np.linspace(-1.0, 1.0, w, dtype=np.float32), indexing="ij")
-    rad = float(np.radians(angle_deg))
-    u = xx * np.cos(rad) + yy * np.sin(rad)
-    v = -xx * np.sin(rad) + yy * np.cos(rad)
-    freq = float(rng.uniform(10.0, 18.0))
-    finger_ridges = 1.0 + float(rng.uniform(0.05, 0.11)) * np.sin(v * freq) - 0.12 * (u * u)
-
-    noise = rng.normal(0.0, 3.5, size=tile.shape).astype(np.float32)
-    out = tile * gain * finger_ridges[..., None] + rgb_shift + noise
-    return np.clip(out, 0, 255).astype(np.uint8)
+    # Stay closely matched to the subject's own skin tone & scene white balance
+    gain = float(rng.uniform(0.96, 1.05))
+    shift = rng.uniform(-3.0, 3.0, size=3).astype(np.float32)
+    return np.clip(base * gain + shift, 35.0, 244.0)
 
 
-def _composite_skin_hand(
+def _render_anatomical_hand(
     img_rgb: np.ndarray,
-    mask_bin: np.ndarray,
-    rng: np.random.Generator,
+    palm_cx: float,
+    palm_cy: float,
+    palm_hw: float,
     angle_deg: float,
+    thumb_side: float,
+    rng: np.random.Generator,
+    finger_spread: float = 0.0,
 ) -> np.ndarray:
-    """Composite a skin-toned hand mask with soft edges and an ambient cast shadow onto the face."""
-    skin_layer = _sample_skin_hand_layer(img_rgb, rng, angle_deg=angle_deg)
-    # Ambient occlusion shadow right outside the palm/finger contour
-    shadow_blur = cv2.GaussianBlur(mask_bin, (11, 11), 3.0)
-    shadow_strength = float(rng.uniform(0.22, 0.42))
-    shadow = np.clip((shadow_blur - mask_bin) * 2.2, 0.0, 1.0) * shadow_strength
-    base = np.clip(img_rgb.astype(np.float32) * (1.0 - shadow[..., None]), 0, 255).astype(np.uint8)
+    """Render an anatomical 2.5D skin-toned hand (wrist + palm + 4 fingers + thumb) onto `img_rgb`.
 
-    soft_mask = cv2.GaussianBlur(mask_bin, (5, 5), 1.0)
-    return _alpha_blend(base, skin_layer, soft_mask)
-
-
-def _draw_palm_and_fingers(
-    mask: np.ndarray,
-    cx: float,
-    cy: float,
-    rx: float,
-    ry: float,
-    angle_deg: float,
-    rng: np.random.Generator,
-) -> None:
-    """Draw a tilted palm ellipse plus 2-4 protruding finger capsules onto `mask`."""
-    cv2.ellipse(
-        mask,
-        (int(round(cx)), int(round(cy))),
-        (max(4, int(round(rx))), max(4, int(round(ry)))),
-        angle_deg,
-        0,
-        360,
-        1.0,
-        -1,
-        cv2.LINE_AA,
-    )
-    n_fingers = int(rng.integers(2, 5))
+    Coordinate frame (u, v) centered at (palm_cx, palm_cy):
+        +u points along the fingers from wrist -> palm -> fingertips.
+        +v points across the palm width (thumb sits on `thumb_side` in {-1, +1}).
+    Wrist extends far along -u so the hand always enters naturally from the image border.
+    """
+    h, w = img_rgb.shape[:2]
+    W = max(float(palm_hw), 8.0)
     rad = float(np.radians(angle_deg))
-    dir_x, dir_y = np.cos(rad), np.sin(rad)
-    perp_x, perp_y = -dir_y, dir_x
-    finger_len = rx * float(rng.uniform(0.55, 0.95))
-    finger_r = max(3, int(round(ry * float(rng.uniform(0.24, 0.36)))))
-    offsets = np.linspace(-0.65 * ry, 0.65 * ry, n_fingers)
-    for off in offsets:
-        sx = cx + off * perp_x + 0.35 * rx * dir_x
-        sy = cy + off * perp_y + 0.35 * rx * dir_y
-        ex = sx + finger_len * dir_x + float(rng.uniform(-2.0, 2.0))
-        ey = sy + finger_len * dir_y + float(rng.uniform(-2.0, 2.0))
-        cv2.line(
-            mask,
-            (int(round(sx)), int(round(sy))),
-            (int(round(ex)), int(round(ey))),
-            1.0,
-            thickness=2 * finger_r,
-            lineType=cv2.LINE_AA,
+    cos_a, sin_a = float(np.cos(rad)), float(np.sin(rad))
+
+    yy, xx = np.meshgrid(np.arange(h, dtype=np.float32), np.arange(w, dtype=np.float32), indexing="ij")
+    dx = xx - float(palm_cx)
+    dy = yy - float(palm_cy)
+    # Local hand coordinates: u along finger direction, v across palm width
+    u = dx * cos_a + dy * sin_a
+    v = -dx * sin_a + dy * cos_a
+
+    # Soft signed distance helper: positive inside, smooth anti-aliased edge (~1.0 px)
+    def _capsule_sdf(pu: np.ndarray, pv: np.ndarray, u0: float, v0: float, u1: float, v1: float, r: float) -> Tuple[np.ndarray, np.ndarray]:
+        du, dv = u1 - u0, v1 - v0
+        seg_len2 = max(du * du + dv * dv, 1e-6)
+        t = np.clip(((pu - u0) * du + (pv - v0) * dv) / seg_len2, 0.0, 1.0)
+        dist = np.hypot(pu - (u0 + t * du), pv - (v0 + t * dv))
+        return r - dist, np.clip(dist / max(r, 1e-4), 0.0, 1.5)
+
+    # 1. Wrist / forearm extending cleanly off-frame along -u (keep tone consistent with palm/face)
+    wrist_hw = 0.74 * W
+    wrist_sdf, wrist_norm = _capsule_sdf(u, v, -8.5 * W, 0.0, -0.45 * W, 0.0, wrist_hw)
+    wrist_shade = 0.88 + 0.16 * np.sqrt(np.clip(1.0 - np.minimum(wrist_norm, 1.0) ** 2, 0.0, 1.0))
+    wrist_shade *= np.clip(1.0 + 0.015 * (u / W), 0.92, 1.01)
+
+    # 2. Palm body (slightly rounded rectangle / dome connecting wrist to knuckles)
+    palm_u_rad = 0.90 * W
+    palm_v_rad = 0.98 * W
+    # Rounded box SDF in (u, v) centered at (0.0, 0.0)
+    corner_r = 0.42 * W
+    qu = np.abs(u) - (palm_u_rad - corner_r)
+    qv = np.abs(v) - (palm_v_rad - corner_r)
+    palm_sdf = corner_r - (np.hypot(np.maximum(qu, 0.0), np.maximum(qv, 0.0)) + np.minimum(np.maximum(qu, qv), 0.0))
+    palm_r_norm = np.hypot(u / (palm_u_rad * 1.15), v / (palm_v_rad * 1.08))
+    palm_shade = 0.90 + 0.15 * np.sqrt(np.clip(1.0 - np.minimum(palm_r_norm, 1.0) ** 2, 0.0, 1.0))
+
+    # Combine wrist + palm smoothly
+    body_sdf = np.maximum(wrist_sdf, palm_sdf)
+    body_shade = np.where(palm_sdf >= wrist_sdf, palm_shade, wrist_shade)
+
+    # 3. Four anatomically proportioned fingers (index, middle, ring, pinky)
+    # Ordered from thumb_side toward pinky side (-thumb_side)
+    s = 1.0 if thumb_side >= 0 else -1.0
+    v_bases = [s * 0.71 * W, s * 0.24 * W, -s * 0.23 * W, -s * 0.69 * W]
+    f_lengths = [1.28 * W, 1.46 * W, 1.32 * W, 0.98 * W]
+    f_radii = [0.235 * W, 0.240 * W, 0.230 * W, 0.205 * W]
+    # Natural slight splay angles (radians)
+    base_splays = [s * 0.06, s * 0.015, -s * 0.025, -s * 0.08]
+    u_knuckle = 0.72 * W
+
+    finger_sdf = np.full_like(u, -999.0)
+    finger_shade = np.ones_like(u, dtype=np.float32)
+    second_best_sdf = np.full_like(u, -999.0)
+
+    for vb, flen, fr, splay in zip(v_bases, f_lengths, f_radii, base_splays):
+        ang = splay * (1.0 + 1.8 * finger_spread)
+        u1 = u_knuckle + flen * float(np.cos(ang))
+        v1 = vb + flen * float(np.sin(ang))
+        sdf_i, norm_i = _capsule_sdf(u, v, u_knuckle - 0.15 * W, vb, u1, v1, fr)
+
+        # Cylindrical 3D shading per finger centered around ~1.00 so skin tone stays faithful
+        cyl = 0.86 + 0.20 * np.sqrt(np.clip(1.0 - np.minimum(norm_i, 1.0) ** 2, 0.0, 1.0))
+        # Subtle inter-phalangeal joint crease at ~45% and ~75% along finger
+        t_along = np.clip((u - u_knuckle) / max(flen, 1e-4), 0.0, 1.0)
+        joint_crease = (
+            1.0
+            - 0.05 * np.exp(-((t_along - 0.44) ** 2) / 0.0025)
+            - 0.04 * np.exp(-((t_along - 0.74) ** 2) / 0.0020)
         )
+        shade_i = cyl * joint_crease
+
+        better = sdf_i > finger_sdf
+        second_best_sdf = np.where(better, finger_sdf, np.maximum(second_best_sdf, sdf_i))
+        finger_shade = np.where(better, shade_i, finger_shade)
+        finger_sdf = np.where(better, sdf_i, finger_sdf)
+
+    # Darken inter-finger seams where two adjacent fingers nearly touch (creates crisp finger separation!)
+    seam_gap = np.abs(finger_sdf - second_best_sdf)
+    seam_inside = (finger_sdf > -0.5) & (second_best_sdf > -2.0)
+    finger_seam = np.where(seam_inside, 0.78 + 0.22 * np.clip(seam_gap / 1.8, 0.0, 1.0), 1.0)
+    finger_shade *= finger_seam
+
+    # 4. Thumb angled naturally out from lower palm side
+    thumb_u0, thumb_v0 = -0.35 * W, s * 0.68 * W
+    thumb_ang = s * float(rng.uniform(0.48, 0.72))
+    thumb_len = 1.05 * W
+    thumb_u1 = thumb_u0 + thumb_len * float(np.cos(thumb_ang))
+    thumb_v1 = thumb_v0 + thumb_len * float(np.sin(thumb_ang))
+    thumb_sdf, thumb_norm = _capsule_sdf(u, v, thumb_u0, thumb_v0, thumb_u1, thumb_v1, 0.265 * W)
+    thumb_shade = 0.87 + 0.19 * np.sqrt(np.clip(1.0 - np.minimum(thumb_norm, 1.0) ** 2, 0.0, 1.0))
+
+    # Merge palm/wrist, fingers, and thumb
+    hand_sdf = np.maximum(np.maximum(body_sdf, finger_sdf), thumb_sdf)
+    hand_shade = np.where(
+        finger_sdf >= np.maximum(body_sdf, thumb_sdf),
+        finger_shade,
+        np.where(thumb_sdf >= body_sdf, thumb_shade, body_shade),
+    )
+
+    # Subtle knuckle-line crease
+    knuckle_crease = 1.0 - 0.05 * np.exp(-((u - (u_knuckle - 0.05 * W)) ** 2) / max((0.14 * W) ** 2, 1.0))
+    hand_shade = np.where((u > u_knuckle - 0.35 * W) & (u < u_knuckle + 0.35 * W), hand_shade * knuckle_crease, hand_shade)
+
+    # Gentle overhead lighting centered at 1.00 (preserves face skin luminance)
+    light_dir = 1.00 + 0.06 * np.clip(-dy / 56.0, -1.0, 1.0) - 0.03 * np.clip(dx / 56.0, -1.0, 1.0)
+    hand_shade = np.clip(hand_shade * light_dir, 0.70, 1.12)
+
+    # Anti-aliased foreground alpha mask (~1.2 px smooth boundary)
+    alpha = np.clip((hand_sdf + 0.7) / 1.4, 0.0, 1.0).astype(np.float32)
+
+    # Build skin-toned RGB hand layer with fine skin texture grain
+    base_skin_rgb = _estimate_cheek_skin_rgb(img_rgb, rng)
+    grain = rng.normal(0.0, 2.8, size=(h, w, 3)).astype(np.float32)
+    hand_rgb = np.clip(base_skin_rgb[None, None, :] * hand_shade[..., None] + grain, 0.0, 255.0).astype(np.uint8)
+
+    # Realistic directional drop shadow cast by the hand onto the face behind it
+    sh_dx = int(rng.integers(2, 5))
+    sh_dy = int(rng.integers(3, 6))
+    shifted_alpha = np.zeros_like(alpha)
+    y_dst_start, y_dst_end = max(0, sh_dy), min(h, h + sh_dy)
+    x_dst_start, x_dst_end = max(0, sh_dx), min(w, w + sh_dx)
+    shifted_alpha[y_dst_start:y_dst_end, x_dst_start:x_dst_end] = alpha[
+        y_dst_start - sh_dy : y_dst_end - sh_dy,
+        x_dst_start - sh_dx : x_dst_end - sh_dx,
+    ]
+    shadow_soft = cv2.GaussianBlur(shifted_alpha, (9, 9), 2.8)
+    shadow_strength = float(rng.uniform(0.28, 0.44))
+    shadow = np.clip(shadow_soft * (1.0 - alpha), 0.0, 1.0) * shadow_strength
+    face_shadowed = np.clip(img_rgb.astype(np.float32) * (1.0 - shadow[..., None]), 0.0, 255.0).astype(np.uint8)
+
+    return _alpha_blend(face_shadowed, hand_rgb, alpha)
 
 
 def apply_eye_occlusion(
@@ -208,30 +293,33 @@ def apply_eye_occlusion(
         return _alpha_blend(img_rgb, overlay, mask)
 
     if style == "skin_hand":
-        # Same-subject skin-toned hand covering 1 eye (45%) or both eyes (55%)
+        # Anatomical life-size hand entering naturally from lower-left / left / right to cover 1 or both eyes
+        from_left = bool(rng.random() < 0.5)
         cover_both = bool(rng.random() < 0.55)
-        if cover_both:
-            cx = 56.0 + float(jx)
-            cy = 52.0 + float(jy)
-            rx = float(rng.uniform(30.0, 44.0))
-            ry = float(rng.uniform(11.0, 17.0))
-            angle = float(rng.uniform(-20.0, 20.0))
-        elif rng.random() < 0.5:
-            cx = 34.0 + float(jx)
-            cy = 52.0 + float(jy)
-            rx = float(rng.uniform(16.0, 24.0))
-            ry = float(rng.uniform(11.0, 16.0))
-            angle = float(rng.uniform(-25.0, 25.0))
+        palm_hw = float(rng.uniform(14.0, 17.5))
+        spread = float(rng.uniform(0.0, 0.28))
+        if from_left:
+            # Wrist exits left/lower-left border; fingers point rightward/slightly upward across eyes
+            palm_cx = float(rng.uniform(44.0, 56.0)) if cover_both else float(rng.uniform(16.0, 26.0))
+            palm_cy = 52.0 + float(rng.uniform(-2.0, 4.0))
+            angle = float(rng.uniform(-22.0, 4.0))
+            thumb_side = 1.0  # thumb downward (+v = +y when angle=0)
         else:
-            cx = 78.0 + float(jx)
-            cy = 52.0 + float(jy)
-            rx = float(rng.uniform(16.0, 24.0))
-            ry = float(rng.uniform(11.0, 16.0))
-            angle = float(rng.uniform(155.0, 205.0))
-        _draw_palm_and_fingers(mask, cx, cy, rx, ry, angle, rng)
-        # Keep eye-occlusion strictly above mouth region (y ~ 92) to avoid cross-head label noise
-        mask[74:, :] = 0.0
-        return _composite_skin_hand(img_rgb, mask, rng, angle_deg=angle)
+            # Wrist exits right/lower-right border; fingers point leftward/slightly upward across eyes
+            palm_cx = float(rng.uniform(56.0, 68.0)) if cover_both else float(rng.uniform(86.0, 96.0))
+            palm_cy = 52.0 + float(rng.uniform(-2.0, 4.0))
+            angle = 180.0 + float(rng.uniform(-4.0, 22.0))
+            thumb_side = -1.0  # thumb downward (+y corresponds to -v when angle=180)
+        return _render_anatomical_hand(
+            img_rgb,
+            palm_cx=palm_cx,
+            palm_cy=palm_cy,
+            palm_hw=palm_hw,
+            angle_deg=angle,
+            thumb_side=thumb_side,
+            rng=rng,
+            finger_spread=spread,
+        )
 
     # Irregular non-skin object patch covering one or both eyes
     cover_both = bool(rng.random() < 0.5)
@@ -322,28 +410,45 @@ def apply_mouth_occlusion(
         return out
 
     if style == "skin_hand":
-        # Same-subject skin-toned hand covering mouth / nose+mouth from below or side
-        cx = 56.0 + float(rng.uniform(-10.0, 10.0))
-        cy = float(rng.uniform(86.0, 98.0))
-        rx = float(rng.uniform(22.0, 34.0))
-        ry = float(rng.uniform(14.0, 22.0))
-        # Hand reaching up from chin, bottom-left, or bottom-right (keep fingertips below eye band)
-        angle = float(rng.choice([-90.0, -60.0, -120.0, 0.0, 180.0])) + float(rng.uniform(-18.0, 18.0))
-        if abs(np.sin(np.radians(angle))) > 0.5:
-            rx = min(rx, 20.0)
-        _draw_palm_and_fingers(mask, cx, cy, rx, ry, angle, rng)
-        # Also cover lower wrist/chin edge so hand enters naturally from frame bottom/side
-        if rng.random() < 0.65:
-            cv2.rectangle(
-                mask,
-                (max(0, int(cx - rx * 0.85)), int(cy)),
-                (min(w - 1, int(cx + rx * 0.85)), h - 1),
-                1.0,
-                -1,
-            )
-        # Keep mouth-occlusion strictly below eye band (y ~ 51) to avoid corrupting occ_eye=0 label
-        mask[:64, :] = 0.0
-        return _composite_skin_hand(img_rgb, mask, rng, angle_deg=angle)
+        # Anatomical life-size hand entering from bottom-left, bottom-right, or side to cover mouth/chin
+        from_left = bool(rng.random() < 0.5)
+        diagonal = bool(rng.random() < 0.65)
+        palm_hw = float(rng.uniform(14.0, 17.5))
+        spread = float(rng.uniform(0.0, 0.25))
+        if diagonal:
+            # Hand reaching diagonally upward from lower-left or lower-right to cup mouth/nose-tip
+            if from_left:
+                palm_cx = float(rng.uniform(36.0, 46.0))
+                palm_cy = float(rng.uniform(98.0, 106.0))
+                angle = float(rng.uniform(-34.0, -18.0))
+                thumb_side = -1.0  # thumb tucked on upper side near cheek
+            else:
+                palm_cx = float(rng.uniform(66.0, 76.0))
+                palm_cy = float(rng.uniform(98.0, 106.0))
+                angle = float(rng.uniform(-162.0, -146.0))
+                thumb_side = 1.0
+        else:
+            # Hand sweeping horizontally across mouth from left or right edge
+            if from_left:
+                palm_cx = float(rng.uniform(36.0, 48.0))
+                palm_cy = float(rng.uniform(91.0, 98.0))
+                angle = float(rng.uniform(-10.0, 6.0))
+                thumb_side = -1.0
+            else:
+                palm_cx = float(rng.uniform(64.0, 76.0))
+                palm_cy = float(rng.uniform(91.0, 98.0))
+                angle = 180.0 + float(rng.uniform(-6.0, 10.0))
+                thumb_side = 1.0
+        return _render_anatomical_hand(
+            img_rgb,
+            palm_cx=palm_cx,
+            palm_cy=palm_cy,
+            palm_hw=palm_hw,
+            angle_deg=angle,
+            thumb_side=thumb_side,
+            rng=rng,
+            finger_spread=spread,
+        )
 
     # Scarf or generic object covering mouth/chin area
     top_y = int(rng.integers(66, 84))
