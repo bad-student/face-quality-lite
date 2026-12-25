@@ -37,7 +37,19 @@ def _cheek_median(roi_ycrcb: np.ndarray, use_skin_mask: bool, min_skin_ratio: fl
     cr_ch = roi_ycrcb[:, :, 1]
     cb_ch = roi_ycrcb[:, :, 2]
 
-    skin_mask = (cr_ch >= 130) & (cr_ch <= 178) & (cb_ch >= 75) & (cb_ch <= 132)
+    # Mid-tone skin chroma bounds in YCrCb
+    mid_skin = (cr_ch >= 130) & (cr_ch <= 178) & (cb_ch >= 75) & (cb_ch <= 132)
+    # In deep shadow (Y < 45) or highlight clipping (Y > 235), chroma physically collapses
+    # toward neutral (128, 128). Preserve neutral/warm extreme-luma pixels so cast shadows
+    # or glare covering most of a cheek are not misclassified as non-skin and discarded.
+    extreme_luma_skin = (
+        ((y_ch < 45) | (y_ch > 235))
+        & (cr_ch >= 126)
+        & (cr_ch <= 178)
+        & (cb_ch >= 75)
+        & (cb_ch <= 132)
+    )
+    skin_mask = mid_skin | extreme_luma_skin
     skin_ratio = float(np.mean(skin_mask))
 
     if use_skin_mask and skin_ratio >= min_skin_ratio:

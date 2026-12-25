@@ -47,6 +47,25 @@ class TestYinYang(unittest.TestCase):
         self.assertLess(res.skin_ratio_l, 0.8)
         self.assertGreater(res.skin_ratio_r, 0.95)
 
+    def test_deep_shadow_chroma_collapse_is_caught(self) -> None:
+        # Physical cast shadow (0.08x brightness) covering ~61% of left cheek collapses Cr to 129 (<130).
+        # Must NOT be discarded as non-skin.
+        lit_skin = np.array([210, 165, 145], dtype=np.uint8)
+        shadow_skin = np.clip(lit_skin.astype(np.float32) * 0.08, 0, 255).astype(np.uint8)
+        img = np.broadcast_to(lit_skin, (112, 112, 3)).copy()
+        img[60:83, 28:39] = shadow_skin  # 11/18 = 61% shadowed, 39% lit
+        res = compute_yinyang(img, eps=20.0, use_skin_mask=True, min_skin_ratio=0.35)
+        self.assertGreater(res.yinyang, 0.50)
+
+    def test_blown_out_glare_chroma_collapse_is_caught(self) -> None:
+        # Specular/window highlight clipping covering ~61% of left cheek collapses Cr/Cb toward 128.
+        normal_skin = np.array([150, 115, 98], dtype=np.uint8)
+        glare = np.array([255, 255, 250], dtype=np.uint8)
+        img = np.broadcast_to(normal_skin, (112, 112, 3)).copy()
+        img[60:83, 28:39] = glare
+        res = compute_yinyang(img, eps=20.0, use_skin_mask=True, min_skin_ratio=0.35)
+        self.assertGreater(res.yinyang, 0.25)
+
 
 if __name__ == "__main__":
     unittest.main()
