@@ -1,0 +1,50 @@
+# 严格模式：实时视频流抓拍（门禁 / 闸机 / 活体引导）
+
+models:
+  yunet: weights/yunet_320x320.onnx
+  blurlight: weights/blurlight_112x112.onnx
+  arcface: weights/mbf_arcface_256.onnx
+  providers: [CPUExecutionProvider]
+
+detect:
+  input_size: [320, 320]
+  min_score: 0.50
+  high_score: 0.75
+  nms_threshold: 0.40
+  enable_auto_rotate: false
+  small_face_refine_px: 64.0
+  small_face_expand: 1.8
+  main_face_area_ratio: 3.0
+  min_face_width: 112.0
+  min_face_height: 112.0
+
+geometry:
+  max_roll: 20.0
+  max_yaw: 15.0
+  max_pitch: 15.0
+  pitch_zero_ratio: 1.42
+  safe_box: [8.0, 8.0, 104.0, 106.0]
+
+quality:
+  max_blur: 0.30
+  min_light: 0.20
+  max_light: 0.82
+  max_occ_eye: 0.45
+  max_occ_mouth: 0.45
+  max_yinyang: 0.14
+  yinyang_eps: 20.0
+  use_skin_mask: true
+  min_skin_ratio: 0.35
+  blurlight_apply_sigmoid: true
+
+feature:
+  # 上线前用 tools/calibrate_thresholds.py 在真实摄像头下校准后填入
+  min_feature_norm: 0.0
+
+multiframe:
+  enabled: true
+  window_size: 12
+  min_frames: 3
+  early_accept_score: 0.86
+  track_iou_threshold: 0.35
+  max_miss_frames: 5

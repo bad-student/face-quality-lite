@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.DS_Store
+.venv/
+venv/
+
+# Large model weights & datasets
+weights/*.onnx
+weights/*.pth
+weights/*.pt
+data/
+runs/
+checkpoints/
+outputs/

@@ -1,0 +1,49 @@
+# 宽松模式：静态存量图 / 证件照 / 用户上传单图
+
+models:
+  yunet: weights/yunet_320x320.onnx
+  blurlight: weights/blurlight_112x112.onnx
+  arcface: weights/mbf_arcface_256.onnx
+  providers: [CPUExecutionProvider]
+
+detect:
+  input_size: [320, 320]
+  min_score: 0.50
+  high_score: 0.70
+  nms_threshold: 0.40
+  enable_auto_rotate: true
+  small_face_refine_px: 64.0
+  small_face_expand: 1.8
+  main_face_area_ratio: 3.0
+  min_face_width: 80.0
+  min_face_height: 80.0
+
+geometry:
+  max_roll: 25.0
+  max_yaw: 20.0
+  max_pitch: 20.0
+  pitch_zero_ratio: 1.42
+  safe_box: [8.0, 8.0, 104.0, 106.0]
+
+quality:
+  max_blur: 0.40
+  min_light: 0.18
+  max_light: 0.88
+  max_occ_eye: 0.55
+  max_occ_mouth: 0.55
+  max_yinyang: 0.18
+  yinyang_eps: 20.0
+  use_skin_mask: true
+  min_skin_ratio: 0.35
+  blurlight_apply_sigmoid: true
+
+feature:
+  min_feature_norm: 0.0
+
+multiframe:
+  enabled: false
+  window_size: 1
+  min_frames: 1
+  early_accept_score: 0.0
+  track_iou_threshold: 0.35
+  max_miss_frames: 0

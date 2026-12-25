@@ -1,0 +1,5 @@
+-r requirements.txt
+torch>=2.1.0
+onnx>=1.15.0
+onnxsim>=0.4.35
+tqdm>=4.66.0
