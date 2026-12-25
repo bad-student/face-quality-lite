@@ -11,7 +11,6 @@ import numpy as np
 
 class ErrorCode(str, Enum):
     OK = "OK"
-    PENDING_MULTI_FRAME = "PENDING_MULTI_FRAME"
     NO_FACE = "NO_FACE"
     MULTIPLE_FACES = "MULTIPLE_FACES"
     LOW_RES = "LOW_RES"
@@ -92,6 +91,8 @@ class FaceResult:
     ok: bool
     code: ErrorCode
     message: str = ""
+    # Note: when rotation_applied != 0, face bbox/landmarks are in the rotated image frame
+    # produced by rotate_image_cw(img_bgr, rotation_applied).
     face: Optional[DetectedFace] = None
     pose: Optional[PoseAngles] = None
     quality: Optional[QualityMetrics] = None

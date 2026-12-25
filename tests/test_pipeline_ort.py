@@ -1,15 +1,17 @@
 """End-to-end ONNX Runtime pipeline tests using programmatically generated valid static ONNX models.
 
 Verifies the real ORT sessions, YuNet 12-head decoding, BlurLightNet 4-logit CPU sigmoid,
-ArcFace L2 normalization + norm check, config loading, all ErrorCode branches, and
-MultiFrameSelector tracking without requiring external downloaded weights.
+ArcFace L2 normalization + norm check, config loading, and all ErrorCode branches
+without requiring external downloaded weights.
 """
 
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 from typing import List, Tuple
 
@@ -177,7 +179,6 @@ class TestPipelineORT(unittest.TestCase):
         feat_norm: float = 22.0,
         config_file: str = "configs/loose_static.yaml",
         min_feat_norm: float = 0.0,
-        enable_multiframe: bool = False,
     ) -> FacePipeline:
         yunet_p = self.tmp_dir / "yunet.onnx"
         bl_p = self.tmp_dir / "blurlight.onnx"
@@ -192,14 +193,11 @@ class TestPipelineORT(unittest.TestCase):
         cfg.models.arcface = str(arc_p)
         cfg.detect.enable_auto_rotate = False
         cfg.feature.min_feature_norm = min_feat_norm
-        cfg.multiframe.enabled = enable_multiframe
         return FacePipeline(cfg)
 
     def test_yaml_configs_load_cleanly(self) -> None:
         strict = PipelineConfig.from_file(REPO_ROOT / "configs/strict_stream.yaml")
         loose = PipelineConfig.from_file(REPO_ROOT / "configs/loose_static.yaml")
-        self.assertTrue(strict.multiframe.enabled)
-        self.assertFalse(loose.multiframe.enabled)
         self.assertTrue(loose.detect.enable_auto_rotate)
         self.assertLess(strict.quality.max_blur, loose.quality.max_blur)
 
@@ -274,21 +272,30 @@ class TestPipelineORT(unittest.TestCase):
         res = self._make_pipeline([self.det_center], feat_norm=8.0, min_feat_norm=14.0).process_image(self.img_clean)
         self.assertEqual(res.code, ErrorCode.LOW_QUALITY_FEATURE)
 
-    def test_multiframe_selector_early_accept(self) -> None:
-        pipe = self._make_pipeline(
-            [self.det_center],
-            bl_probs=(0.05, 0.50, 0.01, 0.01),
-            config_file="configs/strict_stream.yaml",
-            enable_multiframe=True,
-        )
-        # Strict config requires min_frames=3 before early_accept
-        r1 = pipe.process_frame(self.img_clean)
-        r2 = pipe.process_frame(self.img_clean)
-        r3 = pipe.process_frame(self.img_clean)
-        self.assertEqual(r1.code, ErrorCode.PENDING_MULTI_FRAME)
-        self.assertEqual(r2.code, ErrorCode.PENDING_MULTI_FRAME)
-        self.assertEqual(r3.code, ErrorCode.OK)
-        self.assertIsNotNone(r3.embedding)
+    def test_config_unknown_key_warning_and_cwd_independent_paths(self) -> None:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            PipelineConfig.from_dict({"quality": {"max_yinyang_typo": 0.1}, "unknown_sec": {}})
+        messages = [str(w.message) for w in caught]
+        self.assertTrue(any("max_yinyang_typo" in m for m in messages))
+        self.assertTrue(any("unknown_sec" in m for m in messages))
+
+        # Verify from_file resolves relative weights/ paths even when CWD is outside the repo
+        orig_cwd = Path.cwd()
+        try:
+            os.chdir(self.tmp_dir)
+            cfg = PipelineConfig.from_file(REPO_ROOT / "configs/loose_static.yaml")
+            if (REPO_ROOT / "weights/yunet_320x320.onnx").exists():
+                self.assertTrue(Path(cfg.models.yunet).is_file())
+        finally:
+            os.chdir(orig_cwd)
+
+    def test_quality_gate_disabled_at_exact_boundary(self) -> None:
+        # Even if a model saturates occ_mouth to exact 1.0 in float32, setting max_occ_mouth=1.0 disables gate
+        pipe = self._make_pipeline([self.det_center], bl_probs=(0.10, 0.50, 0.02, 0.9999999))
+        pipe.cfg.quality.max_occ_mouth = 1.0
+        res = pipe.process_image(self.img_clean)
+        self.assertEqual(res.code, ErrorCode.OK)
 
 
 if __name__ == "__main__":

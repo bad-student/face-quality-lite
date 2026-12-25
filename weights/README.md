@@ -6,7 +6,7 @@ Place the three static-shape ONNX models in this directory before running the fu
 | :--- | :--- | :--- | :--- | :--- |
 | `yunet_320x320.onnx` | Stage 1 | `[1, 3, 320, 320]` float32 BGR `[0, 255]` | 12 heads (`cls/obj/bbox/kps` at strides `8/16/32`) | Official OpenCV Zoo `face_detection_yunet_2023mar.onnx` (MIT) |
 | `blurlight_112x112.onnx` | Stage 2A | `[1, 3, 112, 112]` float32 RGB `(x - 127.5) / 128.0` | `logits: [1, 4]` (`blur, light, occ_eye, occ_mouth`) | Exported by `train/blurlight/export_onnx.py` (Sigmoid applied in CPU FP32) |
-| `mbf_arcface_256.onnx` | Stage 3 | `[1, 3, 112, 112]` float32 RGB `(x - 127.5) / 128.0` | `embedding: [1, D]` unnormalized (e.g. `D=256` or `512`) | `arcface_torch` MobileFaceNet (`mbf`), L2-normalized in CPU FP32 |
+| `w600k_mbf.onnx` | Stage 3 | `[1, 3, 112, 112]` float32 RGB `(x - 127.5) / 128.0` | `embedding: [1, D]` unnormalized (e.g. `D=512` or `256`) | InsightFace / `arcface_torch` MobileFaceNet (`mbf`), L2-normalized in CPU FP32 |
 
 ## Quick Download (YuNet MIT)
 

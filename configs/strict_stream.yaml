@@ -1,4 +1,4 @@
-# 严格模式：实时视频流抓拍（门禁 / 闸机 / 活体引导）
+# 严格模式：高标准底库注册 / 严格质量门控
 
 models:
   yunet: weights/yunet_320x320.onnx
@@ -38,13 +38,5 @@ quality:
   blurlight_apply_sigmoid: true
 
 feature:
-  # 上线前用 tools/calibrate_thresholds.py 在真实摄像头下校准后填入
+  # 上线前用 tools/calibrate_thresholds.py 在真实样本下校准后填入
   min_feature_norm: 0.0
-
-multiframe:
-  enabled: true
-  window_size: 12
-  min_frames: 3
-  early_accept_score: 0.86
-  track_iou_threshold: 0.35
-  max_miss_frames: 5

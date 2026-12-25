@@ -2,14 +2,14 @@
 
 轻量级开源三模型人脸质量检测与特征提取闭环（Phase 1 · ONNX Runtime 版）：
 
-`YuNet (检测 + 5关键点)` ──► `BlurLightNet (模糊 + 曝光 + 眼部/口鼻遮挡)` + `阴阳脸统计` ──► `ArcFace / MobileFaceNet (256维特征)`
+`YuNet (检测 + 5关键点)` ──► `BlurLightNet (模糊 + 曝光 + 眼部/口鼻遮挡)` + `阴阳脸统计` ──► `ArcFace / MobileFaceNet (512维特征)`
 
 ## 1. 目录结构
 
 ```text
 face-quality-lite/
 ├── configs/
-│   ├── strict_stream.yaml        # 实时视频流抓拍严格阈值（含多帧择优）
+│   ├── strict_stream.yaml        # 严格质量阈值（高标准底库注册）
 │   └── loose_static.yaml         # 静态存量图/证件照宽松阈值（含方向纠偏）
 ├── weights/                      # 放置 3 个静态 ONNX 权重（见 weights/README.md）
 ├── train/blurlight/              # Stage 2A 自训与导出（纯 3x3 Conv + 7x7 GDConv + 遮挡头）
@@ -60,11 +60,8 @@ python -m train.blurlight.export_onnx \
 # 单图 / 目录推理
 python tools/demo.py --config configs/loose_static.yaml --input path/to/image.jpg
 
-# 视频流多帧择优
-python tools/demo.py --config configs/strict_stream.yaml --video 0
-
-# 用 200~300 张真实业务摄像头图统计分位数并标定阈值
-python tools/calibrate_thresholds.py --config configs/strict_stream.yaml --image-dir path/to/real_samples
+# 用 200~300 张真实业务图统计分位数并标定阈值
+python tools/calibrate_thresholds.py --config configs/loose_static.yaml --image-dir path/to/real_samples
 
 # 分阶段耗时压测
 python tools/benchmark.py --config configs/loose_static.yaml --image path/to/face.jpg --iters 100

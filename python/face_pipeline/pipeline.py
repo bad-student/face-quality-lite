@@ -12,14 +12,32 @@ from .config import PipelineConfig
 from .detector_yunet import YuNetDetector, load_image_exif_bgr, select_primary_face
 from .extractor_arcface import ArcFaceExtractor
 from .geometry_align import align_face_112, check_safe_boundary, estimate_pose_5pt
-from .multiframe_selector import CandidateFrame, MultiFrameSelector, compute_total_quality_score
 from .quality_blurlight import BlurLightQuality, preprocess_aligned_112
 from .quality_yinyang import compute_yinyang
 from .types import ErrorCode, FaceResult, QualityMetrics
 
 
+def compute_total_quality_score(
+    pose_score: float,
+    blur: float,
+    light: float,
+    yinyang: float,
+    max_yinyang: float = 0.16,
+    occ_eye: float = 0.0,
+    occ_mouth: float = 0.0,
+) -> float:
+    """Compute composite photo quality score S_total in [0, 1]."""
+    s_pose = float(np.clip(pose_score, 0.0, 1.0))
+    s_blur = float(np.clip(1.0 - blur, 0.0, 1.0))
+    s_light = float(np.clip(1.0 - 2.0 * abs(light - 0.5), 0.0, 1.0))
+    s_yy = float(np.clip(1.0 - min(1.0, yinyang / max(max_yinyang, 1e-5)), 0.0, 1.0))
+    occ_factor = float(np.clip(1.0 - 0.5 * max(occ_eye, occ_mouth), 0.5, 1.0))
+    base = 0.40 * s_pose + 0.35 * s_blur + 0.15 * s_light + 0.10 * s_yy
+    return float(np.clip(base * occ_factor, 0.0, 1.0))
+
+
 class FacePipeline:
-    """Lightweight 3-model cascade pipeline powered by ONNX Runtime."""
+    """Stateless, thread-safe 3-model cascade pipeline powered by ONNX Runtime."""
 
     def __init__(self, config: PipelineConfig, load_arcface: bool = True) -> None:
         self.cfg = config
@@ -43,40 +61,34 @@ class FacePipeline:
                 model_path=config.models.arcface,
                 providers=providers,
             )
-        self.selector = MultiFrameSelector(config.multiframe)
 
     @classmethod
     def from_config_file(cls, config_path: str | Path, load_arcface: bool = True) -> "FacePipeline":
         return cls(PipelineConfig.from_file(config_path), load_arcface=load_arcface)
-
-    def reset_tracker(self) -> None:
-        self.selector.reset()
 
     def process_image_file(self, image_path: str | Path, extract_feature: bool = True) -> FaceResult:
         """Load static image with EXIF orientation applied and run single-image pipeline."""
         bgr = load_image_exif_bgr(image_path)
         return self.process_image(bgr, extract_feature=extract_feature)
 
-    def _run_stage1_and_stage2(
-        self,
-        img_bgr: np.ndarray,
-        allow_auto_rotate: bool,
-    ) -> tuple[Optional[FaceResult], Optional[CandidateFrame], dict[str, float], int]:
+    def process_image(self, img_bgr: np.ndarray, extract_feature: bool = True) -> FaceResult:
+        """Run Stage 1 (detect/align) -> Stage 2 (quality gate) -> Stage 3 (ArcFace) on one image."""
         timings: dict[str, float] = {}
 
         # ---------------- Stage 1: YuNet detection + small-face refinement ----------------
         t0 = time.perf_counter()
         img_work, faces, rot_applied = self.detector.detect_with_auto_rotate(
             img_bgr,
-            enable_auto_rotate=allow_auto_rotate,
+            enable_auto_rotate=self.cfg.detect.enable_auto_rotate,
             score_threshold=self.cfg.detect.min_score,
+            high_score_threshold=self.cfg.detect.high_score,
         )
         primary, is_multi = select_primary_face(faces, self.cfg.detect.main_face_area_ratio)
         if primary is None:
             timings["stage1_detect_ms"] = (time.perf_counter() - t0) * 1000.0
             code = ErrorCode.MULTIPLE_FACES if is_multi else ErrorCode.NO_FACE
             msg = "Multiple comparable faces detected" if is_multi else "No face detected"
-            return FaceResult(ok=False, code=code, message=msg, rotation_applied=rot_applied, timings_ms=timings), None, timings, rot_applied
+            return FaceResult(ok=False, code=code, message=msg, rotation_applied=rot_applied, timings_ms=timings)
 
         primary = self.detector.refine_small_face(
             img_work,
@@ -91,18 +103,13 @@ class FacePipeline:
         t1 = time.perf_counter()
         if primary.bbox.width < self.cfg.detect.min_face_width or primary.bbox.height < self.cfg.detect.min_face_height:
             timings["stage1_geom_ms"] = (time.perf_counter() - t1) * 1000.0
-            return (
-                FaceResult(
-                    ok=False,
-                    code=ErrorCode.LOW_RES,
-                    message=f"Face too small: {primary.bbox.width:.1f}x{primary.bbox.height:.1f}",
-                    face=primary,
-                    rotation_applied=rot_applied,
-                    timings_ms=timings,
-                ),
-                None,
-                timings,
-                rot_applied,
+            return FaceResult(
+                ok=False,
+                code=ErrorCode.LOW_RES,
+                message=f"Face too small: {primary.bbox.width:.1f}x{primary.bbox.height:.1f}",
+                face=primary,
+                rotation_applied=rot_applied,
+                timings_ms=timings,
             )
 
         pose = estimate_pose_5pt(
@@ -119,39 +126,29 @@ class FacePipeline:
             or abs(pose.pitch) > self.cfg.geometry.max_pitch
         ):
             timings["stage1_geom_ms"] = (time.perf_counter() - t1) * 1000.0
-            return (
-                FaceResult(
-                    ok=False,
-                    code=ErrorCode.POSE_ERR,
-                    message=f"Pose out of range: roll={pose.roll:.1f}, yaw={pose.yaw:.1f}, pitch={pose.pitch:.1f}",
-                    face=primary,
-                    pose=pose,
-                    rotation_applied=rot_applied,
-                    timings_ms=timings,
-                ),
-                None,
-                timings,
-                rot_applied,
+            return FaceResult(
+                ok=False,
+                code=ErrorCode.POSE_ERR,
+                message=f"Pose out of range: roll={pose.roll:.1f}, yaw={pose.yaw:.1f}, pitch={pose.pitch:.1f}",
+                face=primary,
+                pose=pose,
+                rotation_applied=rot_applied,
+                timings_ms=timings,
             )
 
         aligned_112, mat_2x3 = align_face_112(img_work, primary.landmarks)
         img_h, img_w = img_work.shape[:2]
         if not check_safe_boundary(mat_2x3, img_w, img_h, safe_box=self.cfg.geometry.safe_box):
             timings["stage1_geom_ms"] = (time.perf_counter() - t1) * 1000.0
-            return (
-                FaceResult(
-                    ok=False,
-                    code=ErrorCode.OUT_OF_BOUND,
-                    message="Face core region clipped by image boundary",
-                    face=primary,
-                    pose=pose,
-                    aligned_112=aligned_112,
-                    rotation_applied=rot_applied,
-                    timings_ms=timings,
-                ),
-                None,
-                timings,
-                rot_applied,
+            return FaceResult(
+                ok=False,
+                code=ErrorCode.OUT_OF_BOUND,
+                message="Face core region clipped by image boundary",
+                face=primary,
+                pose=pose,
+                aligned_112=aligned_112,
+                rotation_applied=rot_applied,
+                timings_ms=timings,
             )
         timings["stage1_geom_ms"] = (time.perf_counter() - t1) * 1000.0
 
@@ -193,139 +190,95 @@ class FacePipeline:
             total_score=total_score,
         )
 
-        # Quality gate checks (ordered by user actionability)
+        # Quality gate checks (ordered by user actionability).
+        # Strict > / < bounds allow setting thresholds to 0.0 or 1.0 to disable a gate
+        # even when FP32 sigmoid saturates to exact 0.0 or 1.0.
         qcfg = self.cfg.quality
-        if bl_out.blur >= qcfg.max_blur:
-            return (
-                FaceResult(
-                    ok=False,
-                    code=ErrorCode.BLURRY,
-                    message=f"Face blurry: blur={bl_out.blur:.3f} >= {qcfg.max_blur}",
-                    face=primary,
-                    pose=pose,
-                    quality=quality,
-                    aligned_112=aligned_112,
-                    rotation_applied=rot_applied,
-                    timings_ms=timings,
-                ),
-                None,
-                timings,
-                rot_applied,
+        if bl_out.blur > qcfg.max_blur:
+            return FaceResult(
+                ok=False,
+                code=ErrorCode.BLURRY,
+                message=f"Face blurry: blur={bl_out.blur:.3f} > {qcfg.max_blur}",
+                face=primary,
+                pose=pose,
+                quality=quality,
+                aligned_112=aligned_112,
+                rotation_applied=rot_applied,
+                timings_ms=timings,
             )
 
-        if bl_out.light <= qcfg.min_light or bl_out.light >= qcfg.max_light:
-            return (
-                FaceResult(
-                    ok=False,
-                    code=ErrorCode.BAD_ILLUMINATION,
-                    message=f"Bad illumination: light={bl_out.light:.3f} not in ({qcfg.min_light}, {qcfg.max_light})",
-                    face=primary,
-                    pose=pose,
-                    quality=quality,
-                    aligned_112=aligned_112,
-                    rotation_applied=rot_applied,
-                    timings_ms=timings,
-                ),
-                None,
-                timings,
-                rot_applied,
+        if bl_out.light < qcfg.min_light or bl_out.light > qcfg.max_light:
+            return FaceResult(
+                ok=False,
+                code=ErrorCode.BAD_ILLUMINATION,
+                message=f"Bad illumination: light={bl_out.light:.3f} not in [{qcfg.min_light}, {qcfg.max_light}]",
+                face=primary,
+                pose=pose,
+                quality=quality,
+                aligned_112=aligned_112,
+                rotation_applied=rot_applied,
+                timings_ms=timings,
             )
 
-        if bl_out.occ_eye >= qcfg.max_occ_eye:
-            return (
-                FaceResult(
-                    ok=False,
-                    code=ErrorCode.OCCLUDED_EYE,
-                    message=f"Eye occlusion detected: occ_eye={bl_out.occ_eye:.3f} >= {qcfg.max_occ_eye}",
-                    face=primary,
-                    pose=pose,
-                    quality=quality,
-                    aligned_112=aligned_112,
-                    rotation_applied=rot_applied,
-                    timings_ms=timings,
-                ),
-                None,
-                timings,
-                rot_applied,
+        if bl_out.occ_eye > qcfg.max_occ_eye:
+            return FaceResult(
+                ok=False,
+                code=ErrorCode.OCCLUDED_EYE,
+                message=f"Eye occlusion detected: occ_eye={bl_out.occ_eye:.3f} > {qcfg.max_occ_eye}",
+                face=primary,
+                pose=pose,
+                quality=quality,
+                aligned_112=aligned_112,
+                rotation_applied=rot_applied,
+                timings_ms=timings,
             )
 
-        if bl_out.occ_mouth >= qcfg.max_occ_mouth:
-            return (
-                FaceResult(
-                    ok=False,
-                    code=ErrorCode.OCCLUDED_MOUTH,
-                    message=f"Mouth/nose occlusion detected: occ_mouth={bl_out.occ_mouth:.3f} >= {qcfg.max_occ_mouth}",
-                    face=primary,
-                    pose=pose,
-                    quality=quality,
-                    aligned_112=aligned_112,
-                    rotation_applied=rot_applied,
-                    timings_ms=timings,
-                ),
-                None,
-                timings,
-                rot_applied,
+        if bl_out.occ_mouth > qcfg.max_occ_mouth:
+            return FaceResult(
+                ok=False,
+                code=ErrorCode.OCCLUDED_MOUTH,
+                message=f"Mouth/nose occlusion detected: occ_mouth={bl_out.occ_mouth:.3f} > {qcfg.max_occ_mouth}",
+                face=primary,
+                pose=pose,
+                quality=quality,
+                aligned_112=aligned_112,
+                rotation_applied=rot_applied,
+                timings_ms=timings,
             )
 
-        if yy_out.yinyang >= qcfg.max_yinyang:
-            return (
-                FaceResult(
-                    ok=False,
-                    code=ErrorCode.ASYMMETRIC_LIGHT,
-                    message=f"Asymmetric cheek lighting: yinyang={yy_out.yinyang:.3f} >= {qcfg.max_yinyang}",
-                    face=primary,
-                    pose=pose,
-                    quality=quality,
-                    aligned_112=aligned_112,
-                    rotation_applied=rot_applied,
-                    timings_ms=timings,
-                ),
-                None,
-                timings,
-                rot_applied,
+        if yy_out.yinyang > qcfg.max_yinyang:
+            return FaceResult(
+                ok=False,
+                code=ErrorCode.ASYMMETRIC_LIGHT,
+                message=f"Asymmetric cheek lighting: yinyang={yy_out.yinyang:.3f} > {qcfg.max_yinyang}",
+                face=primary,
+                pose=pose,
+                quality=quality,
+                aligned_112=aligned_112,
+                rotation_applied=rot_applied,
+                timings_ms=timings,
             )
 
         # Dual-tier detection confidence check (after quality diagnostics!)
         if primary.score < self.cfg.detect.high_score:
-            return (
-                FaceResult(
-                    ok=False,
-                    code=ErrorCode.LOW_DET_SCORE,
-                    message=f"Low detection confidence: score={primary.score:.3f} < {self.cfg.detect.high_score}",
-                    face=primary,
-                    pose=pose,
-                    quality=quality,
-                    aligned_112=aligned_112,
-                    rotation_applied=rot_applied,
-                    timings_ms=timings,
-                ),
-                None,
-                timings,
-                rot_applied,
+            return FaceResult(
+                ok=False,
+                code=ErrorCode.LOW_DET_SCORE,
+                message=f"Low detection confidence: score={primary.score:.3f} < {self.cfg.detect.high_score}",
+                face=primary,
+                pose=pose,
+                quality=quality,
+                aligned_112=aligned_112,
+                rotation_applied=rot_applied,
+                timings_ms=timings,
             )
 
-        candidate = CandidateFrame(
-            face=primary,
-            pose=pose,
-            quality=quality,
-            aligned_112=aligned_112,
-            blob_nchw=blob_nchw,
-        )
-        return None, candidate, timings, rot_applied
-
-    def _run_stage3(
-        self,
-        candidate: CandidateFrame,
-        timings: dict[str, float],
-        rot_applied: int,
-        extract_feature: bool,
-    ) -> FaceResult:
+        # ---------------- Stage 3: ArcFace feature extraction -----------------------------
         embedding: Optional[np.ndarray] = None
         feat_norm: Optional[float] = None
-
         if extract_feature and self.extractor is not None:
             t4 = time.perf_counter()
-            embedding, feat_norm = self.extractor.extract_tensor(candidate.blob_nchw)
+            embedding, feat_norm = self.extractor.extract_tensor(blob_nchw)
             timings["stage3_arcface_ms"] = (time.perf_counter() - t4) * 1000.0
 
             if self.cfg.feature.min_feature_norm > 0.0 and feat_norm < self.cfg.feature.min_feature_norm:
@@ -333,10 +286,10 @@ class FacePipeline:
                     ok=False,
                     code=ErrorCode.LOW_QUALITY_FEATURE,
                     message=f"Feature norm below threshold: {feat_norm:.3f} < {self.cfg.feature.min_feature_norm}",
-                    face=candidate.face,
-                    pose=candidate.pose,
-                    quality=candidate.quality,
-                    aligned_112=candidate.aligned_112,
+                    face=primary,
+                    pose=pose,
+                    quality=quality,
+                    aligned_112=aligned_112,
                     embedding=None,
                     feature_norm=feat_norm,
                     rotation_applied=rot_applied,
@@ -347,52 +300,12 @@ class FacePipeline:
             ok=True,
             code=ErrorCode.OK,
             message="OK",
-            face=candidate.face,
-            pose=candidate.pose,
-            quality=candidate.quality,
-            aligned_112=candidate.aligned_112,
+            face=primary,
+            pose=pose,
+            quality=quality,
+            aligned_112=aligned_112,
             embedding=embedding,
             feature_norm=feat_norm,
             rotation_applied=rot_applied,
             timings_ms=timings,
         )
-
-    def process_image(self, img_bgr: np.ndarray, extract_feature: bool = True) -> FaceResult:
-        """Process a single static image (no multi-frame buffering)."""
-        early_err, candidate, timings, rot_applied = self._run_stage1_and_stage2(
-            img_bgr,
-            allow_auto_rotate=self.cfg.detect.enable_auto_rotate,
-        )
-        if early_err is not None or candidate is None:
-            return early_err  # type: ignore[return-value]
-        return self._run_stage3(candidate, timings, rot_applied, extract_feature=extract_feature)
-
-    def process_frame(self, frame_bgr: np.ndarray, extract_feature: bool = True) -> FaceResult:
-        """Process one frame from a video stream (uses MultiFrameSelector when enabled)."""
-        if not self.cfg.multiframe.enabled:
-            return self.process_image(frame_bgr, extract_feature=extract_feature)
-
-        early_err, candidate, timings, rot_applied = self._run_stage1_and_stage2(
-            frame_bgr,
-            allow_auto_rotate=False,
-        )
-        if early_err is not None or candidate is None:
-            flushed = self.selector.notify_miss()
-            if flushed is not None:
-                return self._run_stage3(flushed, timings, 0, extract_feature=extract_feature)
-            return early_err  # type: ignore[return-value]
-
-        winner = self.selector.update(candidate)
-        if winner is None:
-            return FaceResult(
-                ok=False,
-                code=ErrorCode.PENDING_MULTI_FRAME,
-                message="Frame buffered for multi-frame quality selection",
-                face=candidate.face,
-                pose=candidate.pose,
-                quality=candidate.quality,
-                aligned_112=candidate.aligned_112,
-                rotation_applied=rot_applied,
-                timings_ms=timings,
-            )
-        return self._run_stage3(winner, timings, rot_applied, extract_feature=extract_feature)

@@ -1,8 +1,8 @@
-"""CLI demo for running FacePipeline on a single image, folder, or video file.
+"""CLI demo for running FacePipeline on a single image or image directory.
 
 Usage:
     python tools/demo.py --config configs/loose_static.yaml --input path/to/img.jpg
-    python tools/demo.py --config configs/strict_stream.yaml --video path/to/clip.mp4
+    python tools/demo.py --config configs/loose_static.yaml --input path/to/folder
 """
 
 from __future__ import annotations
@@ -41,8 +41,7 @@ def _format_result(name: str, res) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run FacePipeline demo")
     parser.add_argument("--config", type=Path, default=REPO_ROOT / "configs/loose_static.yaml")
-    parser.add_argument("--input", type=Path, help="Image file or directory")
-    parser.add_argument("--video", type=str, help="Video file path or camera index (e.g. 0)")
+    parser.add_argument("--input", type=Path, required=True, help="Image file or directory")
     parser.add_argument("--no-arcface", action="store_true", help="Run Stage 1 + Stage 2 quality gate only")
     parser.add_argument("--save-aligned", type=Path, help="Optional folder to save accepted aligned_112 faces")
     args = parser.parse_args()
@@ -51,40 +50,22 @@ def main() -> None:
     if args.save_aligned:
         args.save_aligned.mkdir(parents=True, exist_ok=True)
 
-    if args.input:
-        paths = [args.input] if args.input.is_file() else sorted(
-            p for p in args.input.rglob("*") if p.suffix.lower() in IMAGE_EXTS
-        )
-        for p in paths:
-            res = pipeline.process_image_file(p, extract_feature=not args.no_arcface)
-            print(_format_result(p.name, res))
-            if res.ok and res.aligned_112 is not None and args.save_aligned:
-                cv2.imwrite(
-                    str(args.save_aligned / f"{p.stem}_aligned.jpg"),
-                    cv2.cvtColor(res.aligned_112, cv2.COLOR_RGB2BGR),
-                )
-        return
-
-    if args.video is not None:
-        src = int(args.video) if args.video.isdigit() else args.video
-        cap = cv2.VideoCapture(src)
-        if not cap.isOpened():
-            raise RuntimeError(f"Failed to open video source: {args.video}")
-        frame_idx = 0
-        try:
-            while True:
-                ok, frame = cap.read()
-                if not ok:
-                    break
-                frame_idx += 1
-                res = pipeline.process_frame(frame, extract_feature=not args.no_arcface)
-                if res.ok or frame_idx % 10 == 0:
-                    print(_format_result(f"frame_{frame_idx:05d}", res))
-        finally:
-            cap.release()
-        return
-
-    parser.error("Please provide either --input or --video.")
+    paths = [args.input] if args.input.is_file() else sorted(
+        p for p in args.input.rglob("*") if p.suffix.lower() in IMAGE_EXTS
+    )
+    for p in paths:
+        res = pipeline.process_image_file(p, extract_feature=not args.no_arcface)
+        print(_format_result(p.name, res))
+        if res.ok and res.aligned_112 is not None and args.save_aligned:
+            out_stem = (
+                p.stem
+                if args.input.is_file()
+                else "_".join(p.relative_to(args.input).with_suffix("").parts)
+            )
+            cv2.imwrite(
+                str(args.save_aligned / f"{out_stem}_aligned.jpg"),
+                cv2.cvtColor(res.aligned_112, cv2.COLOR_RGB2BGR),
+            )
 
 
 if __name__ == "__main__":

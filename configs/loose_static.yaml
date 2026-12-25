@@ -39,11 +39,3 @@ quality:
 
 feature:
   min_feature_norm: 0.0
-
-multiframe:
-  enabled: false
-  window_size: 1
-  min_frames: 1
-  early_accept_score: 0.0
-  track_iou_threshold: 0.35
-  max_miss_frames: 0

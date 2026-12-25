@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import warnings
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -12,7 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 class ModelPathsConfig:
     yunet: str = "weights/yunet_320x320.onnx"
     blurlight: str = "weights/blurlight_112x112.onnx"
-    arcface: Optional[str] = "weights/mbf_arcface_256.onnx"
+    arcface: Optional[str] = "weights/w600k_mbf.onnx"
     providers: List[str] = field(default_factory=lambda: ["CPUExecutionProvider"])
 
 
@@ -61,33 +62,32 @@ class FeatureConfig:
 
 
 @dataclass
-class MultiFrameConfig:
-    enabled: bool = False
-    window_size: int = 12
-    min_frames: int = 3
-    early_accept_score: float = 0.85
-    track_iou_threshold: float = 0.35
-    max_miss_frames: int = 5
-
-
-@dataclass
 class PipelineConfig:
     models: ModelPathsConfig = field(default_factory=ModelPathsConfig)
     detect: DetectConfig = field(default_factory=DetectConfig)
     geometry: GeometryConfig = field(default_factory=GeometryConfig)
     quality: QualityConfig = field(default_factory=QualityConfig)
     feature: FeatureConfig = field(default_factory=FeatureConfig)
-    multiframe: MultiFrameConfig = field(default_factory=MultiFrameConfig)
 
     @classmethod
     def from_dict(cls, raw: Dict[str, Any]) -> "PipelineConfig":
-        def _build(dc_cls: type, data: Optional[Dict[str, Any]]) -> Any:
+        valid_sections = {"models", "detect", "geometry", "quality", "feature"}
+        for sec in raw:
+            if sec not in valid_sections:
+                warnings.warn(f"Unknown config section ignored: '{sec}'", UserWarning, stacklevel=2)
+
+        def _build(dc_cls: type, section_name: str, data: Optional[Dict[str, Any]]) -> Any:
             if not data:
                 return dc_cls()
             valid_names = {f.name for f in fields(dc_cls)}
             kwargs = {}
             for k, v in data.items():
                 if k not in valid_names:
+                    warnings.warn(
+                        f"Unknown config key ignored: '{section_name}.{k}'",
+                        UserWarning,
+                        stacklevel=3,
+                    )
                     continue
                 if k in ("input_size", "safe_box") and isinstance(v, list):
                     v = tuple(v)
@@ -95,27 +95,46 @@ class PipelineConfig:
             return dc_cls(**kwargs)
 
         return cls(
-            models=_build(ModelPathsConfig, raw.get("models")),
-            detect=_build(DetectConfig, raw.get("detect")),
-            geometry=_build(GeometryConfig, raw.get("geometry")),
-            quality=_build(QualityConfig, raw.get("quality")),
-            feature=_build(FeatureConfig, raw.get("feature")),
-            multiframe=_build(MultiFrameConfig, raw.get("multiframe")),
+            models=_build(ModelPathsConfig, "models", raw.get("models")),
+            detect=_build(DetectConfig, "detect", raw.get("detect")),
+            geometry=_build(GeometryConfig, "geometry", raw.get("geometry")),
+            quality=_build(QualityConfig, "quality", raw.get("quality")),
+            feature=_build(FeatureConfig, "feature", raw.get("feature")),
         )
 
     @classmethod
     def from_file(cls, path: str | Path) -> "PipelineConfig":
-        p = Path(path)
+        p = Path(path).resolve()
         text = p.read_text(encoding="utf-8")
         if p.suffix.lower() == ".json":
-            return cls.from_dict(json.loads(text))
-        try:
-            import yaml  # type: ignore
+            data = json.loads(text)
+        else:
+            try:
+                import yaml  # type: ignore
 
-            data = yaml.safe_load(text) or {}
-        except ImportError:
-            data = _parse_simple_yaml(text)
-        return cls.from_dict(data)
+                data = yaml.safe_load(text) or {}
+            except ImportError:
+                data = _parse_simple_yaml(text)
+
+        cfg = cls.from_dict(data)
+        cfg.models.yunet = _resolve_model_path(cfg.models.yunet, p) or cfg.models.yunet
+        cfg.models.blurlight = _resolve_model_path(cfg.models.blurlight, p) or cfg.models.blurlight
+        cfg.models.arcface = _resolve_model_path(cfg.models.arcface, p)
+        return cfg
+
+
+def _resolve_model_path(raw_path: Optional[str], config_file: Path) -> Optional[str]:
+    """Resolve relative model paths against CWD, config dir, or config parent (repo root)."""
+    if not raw_path:
+        return raw_path
+    p = Path(raw_path)
+    if p.is_absolute() or p.exists():
+        return raw_path
+    for base in (config_file.parent, config_file.parent.parent):
+        candidate = base / p
+        if candidate.exists():
+            return str(candidate)
+    return raw_path
 
 
 def _parse_scalar(val: str) -> Any:
