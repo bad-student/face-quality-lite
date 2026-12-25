@@ -87,7 +87,9 @@ def main() -> None:
             skipped += 1
             continue
 
-        out_path = args.dst_dir / f"{img_path.stem}.jpg"
+        rel_parts = img_path.relative_to(args.src_dir).with_suffix("").parts
+        out_stem = "_".join(rel_parts)
+        out_path = args.dst_dir / f"{out_stem}.jpg"
         aligned_bgr = cv2.cvtColor(aligned_rgb, cv2.COLOR_RGB2BGR)
         cv2.imwrite(str(out_path), aligned_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), args.jpeg_quality])
         saved += 1

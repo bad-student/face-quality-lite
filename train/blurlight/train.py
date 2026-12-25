@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Dict, Tuple
 
 import numpy as np
+import cv2
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
@@ -31,6 +32,14 @@ def set_seed(seed: int) -> None:
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
+
+
+def _worker_init_fn(worker_id: int) -> None:
+    """Prevent OpenCV thread oversubscription inside forked DataLoader workers & seed RNG."""
+    cv2.setNumThreads(0)
+    worker_seed = torch.initial_seed() % (2**32)
+    random.seed(worker_seed)
+    np.random.seed(worker_seed)
 
 
 def compute_losses(
@@ -114,9 +123,11 @@ def main() -> None:
     args.save_dir.mkdir(parents=True, exist_ok=True)
 
     all_paths = collect_image_paths(args.data_dir)
+    if len(all_paths) < 2:
+        raise ValueError(f"Need at least 2 images to split train/val, found {len(all_paths)} in {args.data_dir}")
     rng = random.Random(args.seed)
     rng.shuffle(all_paths)
-    n_val = max(1, int(len(all_paths) * args.val_ratio))
+    n_val = min(len(all_paths) - 1, max(1, int(len(all_paths) * args.val_ratio)))
     val_paths = all_paths[:n_val]
     train_paths = all_paths[n_val:]
 
@@ -124,6 +135,8 @@ def main() -> None:
     train_ds = BlurLightDataset(train_paths, cfg=deg_cfg, is_val=False, seed=args.seed)
     val_ds = BlurLightDataset(val_paths, cfg=deg_cfg, is_val=True, seed=args.seed + 10000)
 
+    dl_gen = torch.Generator()
+    dl_gen.manual_seed(args.seed)
     train_loader = DataLoader(
         train_ds,
         batch_size=args.batch_size,
@@ -131,6 +144,8 @@ def main() -> None:
         num_workers=args.workers,
         pin_memory=(device.type == "cuda"),
         drop_last=len(train_ds) >= args.batch_size,
+        worker_init_fn=_worker_init_fn if args.workers > 0 else None,
+        generator=dl_gen,
     )
     val_loader = DataLoader(
         val_ds,
@@ -138,6 +153,7 @@ def main() -> None:
         shuffle=False,
         num_workers=args.workers,
         pin_memory=(device.type == "cuda"),
+        worker_init_fn=_worker_init_fn if args.workers > 0 else None,
     )
 
     model = BlurLightNet().to(device)

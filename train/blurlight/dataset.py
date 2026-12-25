@@ -51,8 +51,13 @@ class BlurLightDataset(Dataset):
             bgr = cv2.resize(bgr, (112, 112), interpolation=cv2.INTER_AREA)
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
 
-        # Deterministic per-sample RNG during validation for reproducible metrics.
-        rng = np.random.default_rng(self.seed + idx) if self.is_val else np.random.default_rng()
+        # Deterministic per-sample RNG during validation; during training derive seed
+        # from PyTorch's per-worker RNG so DataLoader seeding is reproducible across workers.
+        if self.is_val:
+            sample_seed = self.seed + idx
+        else:
+            sample_seed = int(torch.randint(0, 2**63 - 1, (1,)).item())
+        rng = np.random.default_rng(sample_seed)
         degraded, target_dict = synthesize_sample(rgb, rng=rng, cfg=self.cfg)
 
         # Shared preprocessing matching Stage 2A & Stage 3: RGB (x - 127.5) / 128.0
